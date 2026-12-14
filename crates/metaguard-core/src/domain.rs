@@ -218,9 +218,16 @@ pub struct ChangeSet {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum TagChange {
-    Set { engine_ref: String, value: String },
-    Delete { engine_ref: String },
-    DeleteAll { scope: DeleteScope },
+    Set {
+        engine_ref: String,
+        value: String,
+    },
+    Delete {
+        engine_ref: String,
+    },
+    DeleteAll {
+        scope: DeleteScope,
+    },
     /// Create or replace an arbitrary field, including a user-defined one.
     SetCustom {
         group: String,

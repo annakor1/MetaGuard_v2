@@ -1,8 +1,44 @@
 use crate::make_tag;
+use little_exif::endian::Endian;
+use little_exif::exif_tag::ExifTag;
+use little_exif::exif_tag_format::ExifTagFormat;
+use little_exif::ifd::ExifTagGroup;
 use metaguard_core::{AppError, DeleteScope, FileProbe, Tag, TagChange, WriteReport};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::OnceLock;
+
+type Catalog = HashMap<String, (u16, ExifTagGroup)>;
+
+/// Catalog is derived from the library, not from a hand-written list of fields.
+fn catalog() -> &'static Catalog {
+    static CAT: OnceLock<Catalog> = OnceLock::new();
+    CAT.get_or_init(|| {
+        let mut map = Catalog::new();
+        for group in [
+            ExifTagGroup::GENERIC,
+            ExifTagGroup::EXIF,
+            ExifTagGroup::GPS,
+            ExifTagGroup::INTEROP,
+        ] {
+            for hex in 0u16..=u16::MAX {
+                if let Ok(tag) = ExifTag::from_u16(hex, &group) {
+                    let name = format!("{tag:?}")
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if !name.is_empty() {
+                        map.entry(name).or_insert((hex, group));
+                    }
+                }
+            }
+        }
+        map
+    })
+}
 
 pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     let file = File::open(&probe.path).map_err(|e| AppError::Io(e.to_string()))?;
@@ -30,53 +66,51 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
 }
 
 fn writable(name: &str) -> bool {
-    tag_from_name(name, "").is_some()
+    catalog().contains_key(name)
 }
 
-fn tag_from_name(name: &str, value: &str) -> Option<little_exif::exif_tag::ExifTag> {
-    use little_exif::exif_tag::ExifTag as T;
-    let v = value.to_string();
-    Some(match name {
-        "Artist" => T::Artist(v),
-        "ImageDescription" => T::ImageDescription(v),
-        "Copyright" => T::Copyright(v),
-        "Software" => T::Software(v),
-        "Make" => T::Make(v),
-        "Model" => T::Model(v),
-        "DateTime" | "ModifyDate" => T::ModifyDate(v),
-        "DateTimeOriginal" => T::DateTimeOriginal(v),
-        "CreateDate" => T::CreateDate(v),
-        "SpectralSensitivity" => T::SpectralSensitivity(v),
-        "OffsetTime" => T::OffsetTime(v),
-        "OffsetTimeOriginal" => T::OffsetTimeOriginal(v),
-        "OffsetTimeDigitized" => T::OffsetTimeDigitized(v),
-        "SubSecTime" => T::SubSecTime(v),
-        "SubSecTimeOriginal" => T::SubSecTimeOriginal(v),
-        "SubSecTimeDigitized" => T::SubSecTimeDigitized(v),
-        "RelatedSoundFile" => T::RelatedSoundFile(v),
-        "ImageUniqueID" => T::ImageUniqueID(v),
-        "OwnerName" => T::OwnerName(v),
-        "SerialNumber" => T::SerialNumber(v),
-        "LensMake" => T::LensMake(v),
-        "LensModel" => T::LensModel(v),
-        "LensSerialNumber" => T::LensSerialNumber(v),
-        "GPSLatitudeRef" => T::GPSLatitudeRef(v),
-        "GPSLongitudeRef" => T::GPSLongitudeRef(v),
-        "GPSSatellites" => T::GPSSatellites(v),
-        "GPSStatus" => T::GPSStatus(v),
-        "GPSMeasureMode" => T::GPSMeasureMode(v),
-        "GPSSpeedRef" => T::GPSSpeedRef(v),
-        "GPSTrackRef" => T::GPSTrackRef(v),
-        "GPSImgDirectionRef" => T::GPSImgDirectionRef(v),
-        "GPSMapDatum" => T::GPSMapDatum(v),
-        "GPSDestLatitudeRef" => T::GPSDestLatitudeRef(v),
-        "GPSDestLongitudeRef" => T::GPSDestLongitudeRef(v),
-        "GPSDestBearingRef" => T::GPSDestBearingRef(v),
-        "GPSDestDistanceRef" => T::GPSDestDistanceRef(v),
-        "GPSDateStamp" => T::GPSDateStamp(v),
-        "UserComment" => T::UserComment(v.into_bytes()),
-        _ => return None,
-    })
+fn tag_from_name(name: &str, value: &str) -> Option<ExifTag> {
+    let (hex, group) = *catalog().get(name)?;
+    let template = ExifTag::from_u16(hex, &group).ok()?;
+    let format = template.format();
+    let raw = encode_value(format, value)?;
+    ExifTag::from_u16_with_data(hex, &format, &raw, &Endian::Little, &group).ok()
+}
+
+fn encode_value(format: ExifTagFormat, value: &str) -> Option<Vec<u8>> {
+    let bytes = match format {
+        ExifTagFormat::STRING => {
+            let mut b = value.as_bytes().to_vec();
+            b.push(0);
+            b
+        }
+        ExifTagFormat::INT8U | ExifTagFormat::UNDEF => value.as_bytes().to_vec(),
+        ExifTagFormat::INT16U => value.parse::<u16>().ok()?.to_le_bytes().to_vec(),
+        ExifTagFormat::INT32U => value.parse::<u32>().ok()?.to_le_bytes().to_vec(),
+        ExifTagFormat::INT8S => vec![value.parse::<i8>().ok()? as u8],
+        ExifTagFormat::INT16S => value.parse::<i16>().ok()?.to_le_bytes().to_vec(),
+        ExifTagFormat::INT32S => value.parse::<i32>().ok()?.to_le_bytes().to_vec(),
+        ExifTagFormat::RATIONAL64U => {
+            let (n, d) = parse_rational(value)?;
+            let mut b = (n as u32).to_le_bytes().to_vec();
+            b.extend_from_slice(&(d as u32).to_le_bytes());
+            b
+        }
+        ExifTagFormat::RATIONAL64S => {
+            let (n, d) = parse_rational(value)?;
+            let mut b = (n as i32).to_le_bytes().to_vec();
+            b.extend_from_slice(&(d as i32).to_le_bytes());
+            b
+        }
+        ExifTagFormat::FLOAT => value.parse::<f32>().ok()?.to_le_bytes().to_vec(),
+        ExifTagFormat::DOUBLE => value.parse::<f64>().ok()?.to_le_bytes().to_vec(),
+    };
+    Some(bytes)
+}
+
+fn parse_rational(value: &str) -> Option<(i64, i64)> {
+    let (n, d) = value.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
 }
 
 fn source_value(source: &Path, engine_ref: &str) -> Option<String> {
@@ -167,8 +201,8 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 let new_tag = tag_from_name(new_name, &value).ok_or_else(|| {
                     AppError::Parse(format!("unsupported target EXIF field: {new_name}"))
                 })?;
-                let old_tag = tag_from_name(old_name, "")
-                    .ok_or_else(|| AppError::ReadOnlyFormat)?;
+                let old_tag =
+                    tag_from_name(old_name, "").ok_or(AppError::ReadOnlyFormat)?;
                 metadata.set_tag(new_tag);
                 metadata.remove_tag(old_tag);
                 applied += 1;

@@ -252,11 +252,7 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                         }
                     }
                 }
-                TagChange::SetCustom {
-                    group,
-                    name,
-                    value,
-                } => {
+                TagChange::SetCustom { group, name, value } => {
                     if group == "Office.Core" {
                         let x = core.get_or_insert_with(default_core_xml);
                         match set_flat_xml(x, name, value) {

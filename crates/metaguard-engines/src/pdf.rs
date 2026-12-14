@@ -59,17 +59,8 @@ fn pdf_key_name(key: &[u8]) -> String {
 }
 
 fn is_writable_info_key(name: &str) -> bool {
-    matches!(
-        name,
-        "Title"
-            | "Author"
-            | "Subject"
-            | "Keywords"
-            | "Creator"
-            | "Producer"
-            | "CreationDate"
-            | "ModDate"
-    )
+    // All Info dictionary keys are user metadata; no hard-coded whitelist.
+    !name.trim().is_empty()
 }
 
 fn object_to_string(obj: &Object) -> String {

@@ -345,12 +345,46 @@ async function deleteTag(tag) {
   }
 }
 
-function addField() {
-  showToast("Добавление пользовательских полей: следующий этап");
+async function addField() {
+  if (!state.path) return;
+  const group = prompt("Группа поля (Office.Custom / PDF.Info / EXIF / AUDIO)", "Office.Custom");
+  if (!group) return;
+  const name = prompt("Название нового поля");
+  if (!name) return;
+  const value = prompt("Значение поля", "");
+  if (value === null) return;
+  if (!isTauri) return showToast("Демо-режим: поле не добавлено");
+  try {
+    await invoke("apply_changes", {
+      path: state.path,
+      changes: [{ op: "setCustom", group, name, value }],
+      backup: true,
+    });
+    showToast("Поле добавлено");
+    await loadFile(state.path);
+  } catch (e) {
+    showToast(String(e), true);
+  }
 }
 
-function renameTag(tag) {
-  showToast("Переименование полей: следующий этап");
+async function renameTag(tag) {
+  if (!state.path) return;
+  const newName = prompt("Новое название поля", tag.key.name);
+  if (!newName || newName === tag.key.name) return;
+  if (!isTauri) return showToast("Демо-режим: поле не переименовано");
+  try {
+    await invoke("apply_changes", {
+      path: state.path,
+      changes: [
+        { op: "rename", engineRef: tag.engineRef, newName },
+      ],
+      backup: true,
+    });
+    showToast("Поле переименовано");
+    await loadFile(state.path);
+  } catch (e) {
+    showToast(String(e), true);
+  }
 }
 
 /* ---------- панель: чувствительные данные ---------- */

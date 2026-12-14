@@ -55,10 +55,24 @@ impl ReadService {
             capabilities,
             fingerprint,
         };
-        let groups = summarize(&engine_snapshot.tags);
+        let mut tags = engine_snapshot.tags;
+        // Service fields are part of the editing list too — nothing is hidden.
+        let file_group = TagGroup::new("File");
+        let service = [
+            ("FileName", document.display_name.clone()),
+            ("FilePath", document.path.clone()),
+            ("FileSize", document.size.to_string()),
+            ("Format", document.format.display_name.clone()),
+            ("MimeType", document.format.mime.clone()),
+            ("Engine", engine.id().to_string()),
+        ];
+        for (name, value) in service {
+            tags.push(service_tag(&file_group, name, value));
+        }
+        let groups = summarize(&tags);
         Ok(MetadataSnapshot {
             document,
-            tags: engine_snapshot.tags,
+            tags,
             groups,
             warnings: engine_snapshot.warnings,
             engine_versions: vec![engine_snapshot.engine_version],
@@ -100,6 +114,27 @@ impl ReadService {
             groups: snapshot.groups.clone(),
             truncated: snapshot.truncated,
         }
+    }
+}
+
+fn service_tag(group: &TagGroup, name: &str, value: String) -> Tag {
+    Tag {
+        id: Uuid::new_v4(),
+        key: TagKey {
+            group: group.clone(),
+            name: name.to_string(),
+            index: 0,
+        },
+        display_name: name.to_string(),
+        description: None,
+        value: TagValue::Text {
+            value: value.clone(),
+        },
+        raw_value: Some(value),
+        writable: false,
+        risk: Vec::new(),
+        engine_ref: format!("File:{name}"),
+        conflicts: Vec::new(),
     }
 }
 
@@ -243,20 +278,30 @@ fn verify(
             }
             TagChange::SetCustom { name, .. } => {
                 if !snap.tags.iter().any(|t| t.key.name == *name) {
-                    return Err(AppError::Parse(format!("custom field missing after write: {name}")));
+                    return Err(AppError::Parse(format!(
+                        "custom field missing after write: {name}"
+                    )));
                 }
             }
-            TagChange::Rename { engine_ref, new_name } => {
+            TagChange::Rename {
+                engine_ref,
+                new_name,
+            } => {
                 if snap.tags.iter().any(|t| &t.engine_ref == engine_ref) {
-                    return Err(AppError::Parse(format!("field was not renamed: {engine_ref}")));
+                    return Err(AppError::Parse(format!(
+                        "field was not renamed: {engine_ref}"
+                    )));
                 }
                 let group = engine_ref.split_once(':').map(|(g, _)| g).unwrap_or("");
                 let expected = format!("{group}:{new_name}");
-                if !snap.tags
+                if !snap
+                    .tags
                     .iter()
                     .any(|t| t.engine_ref == expected || t.key.name == *new_name)
                 {
-                    return Err(AppError::Parse(format!("renamed field missing: {new_name}")));
+                    return Err(AppError::Parse(format!(
+                        "renamed field missing: {new_name}"
+                    )));
                 }
             }
             TagChange::DeleteAll { scope } => {

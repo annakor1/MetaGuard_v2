@@ -118,7 +118,10 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 tag.insert_text(key, value.clone());
                 applied += 1;
             }
-            TagChange::Rename { engine_ref, new_name } => {
+            TagChange::Rename {
+                engine_ref,
+                new_name,
+            } => {
                 let old_name = tag_name(engine_ref);
                 let value = source_value(source, engine_ref)
                     .ok_or_else(|| AppError::Parse(format!("field not found: {engine_ref}")))?;

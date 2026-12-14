@@ -196,3 +196,69 @@ fn audio_delete_all_removes_tags() {
     assert!(!snap.tags.iter().any(|t| t.writable));
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn ooxml_custom_field_add_and_rename() {
+    let path = temp_copy("sample.docx");
+    apply(
+        &path,
+        vec![TagChange::SetCustom {
+            group: "Office.Custom".into(),
+            name: "Reviewer".into(),
+            value: "Alice".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.name == "Reviewer" && t.value.display() == "Alice"));
+
+    apply(
+        &path,
+        vec![TagChange::Rename {
+            engine_ref: "Office.Custom:Reviewer".into(),
+            new_name: "CheckedBy".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(!snap.tags.iter().any(|t| t.key.name == "Reviewer"));
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.name == "CheckedBy" && t.value.display() == "Alice"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pdf_custom_field_add_and_rename() {
+    let path = temp_copy("sample.pdf");
+    apply(
+        &path,
+        vec![TagChange::SetCustom {
+            group: "PDF.Info".into(),
+            name: "CustomOne".into(),
+            value: "First".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.name == "CustomOne" && t.value.display() == "First"));
+
+    apply(
+        &path,
+        vec![TagChange::Rename {
+            engine_ref: "PDF.Info:CustomOne".into(),
+            new_name: "CustomTwo".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(!snap.tags.iter().any(|t| t.key.name == "CustomOne"));
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.name == "CustomTwo" && t.value.display() == "First"));
+    fs::remove_file(path).unwrap();
+}
