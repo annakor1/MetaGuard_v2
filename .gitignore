@@ -8,3 +8,4 @@ src-tauri/target/
 .playwright-mcp/
 IMPLEMENTATION_PLAN.md
 ARCHITECTURE.md
+screenshots/
