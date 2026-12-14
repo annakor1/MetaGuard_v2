@@ -1,0 +1,18 @@
+[package]
+name = "metaguard-engines"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+metaguard-core = { path = "../metaguard-core" }
+uuid.workspace = true
+kamadak-exif = "0.6"
+little_exif = "0.6"
+lofty = "0.26"
+lopdf = "0.48"
+zip = "9"
+quick-xml = "0.42"
+
+[dev-dependencies]
+metaguard-platform = { path = "../metaguard-platform" }

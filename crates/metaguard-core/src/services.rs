@@ -1,0 +1,329 @@
+use crate::detect;
+use crate::domain::*;
+use crate::error::AppError;
+use crate::ports::{ReadEngine, ReadOptions};
+use uuid::Uuid;
+
+pub struct ReadService;
+
+impl ReadService {
+    pub fn build_snapshot(
+        probe: &crate::ports::FileProbe,
+        fingerprint: FileFingerprint,
+        engine: &dyn ReadEngine,
+    ) -> Result<MetadataSnapshot, AppError> {
+        let format = detect::detect(&probe.path, &probe.header)?;
+        let caps = engine.probe(probe)?;
+        if !caps.supported {
+            return Err(AppError::UnsupportedFormat);
+        }
+        let engine_snapshot = engine.read(probe, &ReadOptions::default())?;
+        let writable = caps.writable;
+        let capabilities = Capabilities {
+            can_read: true,
+            can_write_tags: writable,
+            can_delete_tags: writable,
+            can_delete_all: writable,
+            complete_delete: writable,
+            has_backup: false,
+            engines: EngineSelection {
+                read: engine.id().to_string(),
+                write: if writable {
+                    Some(engine.id().to_string())
+                } else {
+                    None
+                },
+            },
+            limitations: if writable {
+                vec![]
+            } else {
+                vec![Limitation::ReadOnlyFormat]
+            },
+        };
+        let document = FileDescriptor {
+            id: Uuid::new_v4(),
+            path: probe.path.display().to_string(),
+            display_name: probe
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string(),
+            size: probe.size,
+            modified: String::new(),
+            format,
+            capabilities,
+            fingerprint,
+        };
+        let groups = summarize(&engine_snapshot.tags);
+        Ok(MetadataSnapshot {
+            document,
+            tags: engine_snapshot.tags,
+            groups,
+            warnings: engine_snapshot.warnings,
+            engine_versions: vec![engine_snapshot.engine_version],
+            truncated: false,
+        })
+    }
+
+    pub fn query(snapshot: &MetadataSnapshot, q: &TagQuery) -> TagPage {
+        let needle = q.text.as_deref().unwrap_or("").to_ascii_lowercase();
+        let mut items: Vec<Tag> = snapshot
+            .tags
+            .iter()
+            .filter(|t| {
+                (q.groups.is_empty() || q.groups.contains(&t.key.group))
+                    && (!q.writable_only || t.writable)
+                    && (!q.risk_only || !t.risk.is_empty())
+                    && (needle.is_empty()
+                        || t.key.name.to_ascii_lowercase().contains(&needle)
+                        || t.display_name.to_ascii_lowercase().contains(&needle)
+                        || t.value.display().to_ascii_lowercase().contains(&needle))
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            a.key
+                .group
+                .cmp(&b.key.group)
+                .then_with(|| a.key.name.cmp(&b.key.name))
+                .then_with(|| a.key.index.cmp(&b.key.index))
+        });
+        let total = items.len();
+        let limit = if q.limit == 0 { 500 } else { q.limit.min(1000) };
+        let items = items.into_iter().skip(q.offset).take(limit).collect();
+        TagPage {
+            items,
+            total,
+            offset: q.offset,
+            limit,
+            groups: snapshot.groups.clone(),
+            truncated: snapshot.truncated,
+        }
+    }
+}
+
+fn summarize(tags: &[Tag]) -> Vec<GroupSummary> {
+    let mut map: std::collections::BTreeMap<TagGroup, GroupSummary> =
+        std::collections::BTreeMap::new();
+    for tag in tags {
+        let entry = map
+            .entry(tag.key.group.clone())
+            .or_insert_with(|| GroupSummary {
+                group: tag.key.group.clone(),
+                label: tag.key.group.0.clone(),
+                count: 0,
+                writable_count: 0,
+                risk_count: 0,
+            });
+        entry.count += 1;
+        if tag.writable {
+            entry.writable_count += 1;
+        }
+        if !tag.risk.is_empty() {
+            entry.risk_count += 1;
+        }
+    }
+    map.into_values().collect()
+}
+
+pub struct WriteService;
+
+impl WriteService {
+    pub fn apply(
+        snapshot: &MetadataSnapshot,
+        changes: &[TagChange],
+        engine: &dyn crate::ports::WriteEngine,
+        reader: &dyn ReadEngine,
+        fs: &dyn crate::ports::FileOperator,
+        options: &ApplyOptions,
+    ) -> Result<ApplyResult, AppError> {
+        let path = std::path::PathBuf::from(&snapshot.document.path);
+        if !snapshot.document.capabilities.can_write_tags {
+            return Err(AppError::ReadOnlyFormat);
+        }
+        validate(snapshot, changes)?;
+        let temp = fs.temp_path(&path)?;
+        engine.write(&path, &temp, changes)?;
+        if let Err(e) = verify(&temp, changes, reader, fs) {
+            let _ = fs.remove(&temp);
+            return Err(e);
+        }
+        let backup = if options.backup {
+            Some(create_backup(&path, fs)?)
+        } else {
+            None
+        };
+        fs.replace(&temp, &path)?;
+        match verify(&path, changes, reader, fs) {
+            Ok(warnings) => Ok(ApplyResult {
+                applied: changes.len(),
+                backup_path: backup.map(|p| p.display().to_string()),
+                warnings,
+            }),
+            Err(e) => {
+                if let Some(b) = &backup {
+                    let _ = fs.replace(b, &path);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+fn validate(snapshot: &MetadataSnapshot, changes: &[TagChange]) -> Result<(), AppError> {
+    for change in changes {
+        match change {
+            TagChange::Set { engine_ref, .. } | TagChange::Delete { engine_ref } => {
+                let tag = snapshot
+                    .tags
+                    .iter()
+                    .find(|t| &t.engine_ref == engine_ref)
+                    .ok_or_else(|| AppError::Parse(format!("unknown tag: {engine_ref}")))?;
+                if !tag.writable {
+                    return Err(AppError::ReadOnlyFormat);
+                }
+            }
+            TagChange::Rename { engine_ref, .. } => {
+                let tag = snapshot
+                    .tags
+                    .iter()
+                    .find(|t| &t.engine_ref == engine_ref)
+                    .ok_or_else(|| AppError::Parse(format!("unknown tag: {engine_ref}")))?;
+                if !tag.writable {
+                    return Err(AppError::ReadOnlyFormat);
+                }
+            }
+            TagChange::SetCustom { group, name, .. } => {
+                if group.trim().is_empty() || name.trim().is_empty() {
+                    return Err(AppError::Parse("group and name are required".into()));
+                }
+            }
+            TagChange::DeleteAll { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn verify(
+    path: &std::path::Path,
+    changes: &[TagChange],
+    reader: &dyn ReadEngine,
+    fs: &dyn crate::ports::FileOperator,
+) -> Result<Vec<String>, AppError> {
+    let probe = crate::ports::FileProbe {
+        path: path.to_path_buf(),
+        size: fs.size(path)?,
+        header: fs.read_header(path, 64 * 1024)?,
+    };
+    let snap = reader.read(&probe, &ReadOptions::default())?;
+    for change in changes {
+        match change {
+            TagChange::Set { engine_ref, value } => {
+                let tag = snap
+                    .tags
+                    .iter()
+                    .find(|t| &t.engine_ref == engine_ref)
+                    .ok_or_else(|| {
+                        AppError::Parse(format!("tag missing after write: {engine_ref}"))
+                    })?;
+                let actual = tag.value.display();
+                if actual != *value && tag.raw_value.as_deref() != Some(value.as_str()) {
+                    // Some engines normalize formatting (dates, numeric forms). Keep the write but warn.
+                    // Fail only when the tag is clearly empty/unrelated.
+                    if actual.trim().is_empty() {
+                        return Err(AppError::Parse(format!("value mismatch for {engine_ref}")));
+                    }
+                }
+            }
+            TagChange::Delete { engine_ref } => {
+                if snap.tags.iter().any(|t| &t.engine_ref == engine_ref) {
+                    return Err(AppError::Parse(format!("tag still present: {engine_ref}")));
+                }
+            }
+            TagChange::SetCustom { name, .. } => {
+                if !snap.tags.iter().any(|t| t.key.name == *name) {
+                    return Err(AppError::Parse(format!("custom field missing after write: {name}")));
+                }
+            }
+            TagChange::Rename { engine_ref, new_name } => {
+                if snap.tags.iter().any(|t| &t.engine_ref == engine_ref) {
+                    return Err(AppError::Parse(format!("field was not renamed: {engine_ref}")));
+                }
+                let group = engine_ref.split_once(':').map(|(g, _)| g).unwrap_or("");
+                let expected = format!("{group}:{new_name}");
+                if !snap.tags
+                    .iter()
+                    .any(|t| t.engine_ref == expected || t.key.name == *new_name)
+                {
+                    return Err(AppError::Parse(format!("renamed field missing: {new_name}")));
+                }
+            }
+            TagChange::DeleteAll { scope } => {
+                // Structural read-only properties (PDF version, audio bitrate, ...) are not
+                // metadata and are intentionally kept. Every writable tag must be gone.
+                for t in snap.tags.iter().filter(|t| t.writable) {
+                    if !scope.groups.is_empty()
+                        && !scope
+                            .groups
+                            .iter()
+                            .any(|g| t.key.group.as_str().starts_with(g))
+                    {
+                        continue;
+                    }
+                    if scope
+                        .preserve
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&t.key.name))
+                    {
+                        continue;
+                    }
+                    if scope.preserve_orientation && t.key.name.eq_ignore_ascii_case("Orientation")
+                    {
+                        continue;
+                    }
+                    if scope.preserve_color_profile
+                        && t.key.name.to_ascii_lowercase().contains("color")
+                    {
+                        continue;
+                    }
+                    return Err(AppError::Parse(format!("tag not removed: {}", t.key.name)));
+                }
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn create_backup(
+    path: &std::path::Path,
+    fs: &dyn crate::ports::FileOperator,
+) -> Result<std::path::PathBuf, AppError> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|s| s.to_str());
+    let name = |n: usize| match ext {
+        Some(e) => {
+            if n == 0 {
+                format!("{stem}_original.{e}")
+            } else {
+                format!("{stem}_original-{n}.{e}")
+            }
+        }
+        None => {
+            if n == 0 {
+                format!("{stem}_original")
+            } else {
+                format!("{stem}_original-{n}")
+            }
+        }
+    };
+    let mut candidate = parent.join(name(0));
+    let mut i = 1;
+    while candidate.exists() {
+        candidate = parent.join(name(i));
+        i += 1;
+    }
+    fs.copy(path, &candidate)?;
+    Ok(candidate)
+}

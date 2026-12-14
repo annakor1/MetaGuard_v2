@@ -1,0 +1,150 @@
+use metaguard_core::{ApplyResult, FileDescriptor, MetadataSnapshot, ReadService, Tag, TagChange};
+use metaguard_engines::LibraryEngine;
+use metaguard_platform::probe_file;
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+const FILE_OPENED_EVENT: &str = "metaguard-file-opened";
+const FILE_UPDATED_EVENT: &str = "metaguard-file-updated";
+
+static CURRENT_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+fn current_path() -> Option<String> {
+    CURRENT_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_current_path(path: String) -> Option<String> {
+    CURRENT_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(path)
+}
+
+fn snapshot(path: &str) -> Result<MetadataSnapshot, String> {
+    let (probe, fp) = probe_file(path).map_err(|e| format!("{}: {e}", e.code()))?;
+    let engine = LibraryEngine::new();
+    ReadService::build_snapshot(&probe, fp, &engine).map_err(|e| format!("{}: {e}", e.code()))
+}
+
+fn ensure_window(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+    view: &str,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(label) {
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        label,
+        WebviewUrl::App(format!("index.html?view={view}").into()),
+    )
+    .title(title)
+    .inner_size(width, height)
+    .min_inner_size(380.0, 300.0)
+    .resizable(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(
+            "Files",
+            &[
+                "jpg", "jpeg", "png", "tif", "tiff", "webp", "pdf", "mp3", "flac", "ogg", "wav",
+                "docx", "xlsx", "pptx", "doc", "xls", "ppt",
+            ],
+        )
+        .blocking_pick_file();
+    Ok(picked
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string()))
+}
+
+/// Validate a file and notify every open view about it.
+/// The Ghidra-style docking panels live in the main window; separate OS windows
+/// are opened on demand through `open_companion_window`.
+#[tauri::command]
+pub fn open_file_session(app: AppHandle, path: String) -> Result<String, String> {
+    let snap = snapshot(&path)?;
+    let canonical = snap.document.path.clone();
+
+    set_current_path(canonical.clone());
+    app.emit(FILE_OPENED_EVENT, canonical.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(canonical)
+}
+
+/// Open (or focus) a panel as a standalone OS window.
+#[tauri::command]
+pub fn open_companion_window(app: AppHandle, view: String) -> Result<(), String> {
+    let (title, width, height) = match view.as_str() {
+        "sensitive" => ("MetaGuard — конфиденциальные данные", 780.0, 620.0),
+        "cleanup" => ("MetaGuard — очистка метаданных", 520.0, 420.0),
+        "main" => ("MetaGuard — метаданные", 900.0, 700.0),
+        other => return Err(format!("unknown view: {other}")),
+    };
+    ensure_window(
+        &app,
+        &format!("companion_{view}"),
+        title,
+        &view,
+        width,
+        height,
+    )
+}
+
+/// Lets a window that starts later pick up the already opened file.
+#[tauri::command]
+pub fn get_current_file() -> Option<String> {
+    current_path()
+}
+
+#[tauri::command]
+pub fn probe_document(path: String) -> Result<FileDescriptor, String> {
+    Ok(snapshot(&path)?.document)
+}
+
+#[tauri::command]
+pub fn load_tags(path: String) -> Result<Vec<Tag>, String> {
+    Ok(snapshot(&path)?.tags)
+}
+
+#[tauri::command]
+pub fn apply_changes(
+    app: AppHandle,
+    path: String,
+    changes: Vec<TagChange>,
+    backup: bool,
+) -> Result<ApplyResult, String> {
+    let snap = snapshot(&path)?;
+    let engine = LibraryEngine::new();
+    let fs = metaguard_platform::PlatformFs;
+    let result = metaguard_core::WriteService::apply(
+        &snap,
+        &changes,
+        &engine,
+        &engine,
+        &fs,
+        &metaguard_core::ApplyOptions { backup },
+    )
+    .map_err(|e| format!("{}: {e}", e.code()))?;
+
+    // All three windows must show the new state after a write.
+    app.emit(FILE_UPDATED_EVENT, snap.document.path.clone())
+        .map_err(|e| e.to_string())?;
+    Ok(result)
+}

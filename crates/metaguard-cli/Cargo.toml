@@ -1,0 +1,15 @@
+[package]
+name = "metaguard-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "metaguard"
+path = "src/main.rs"
+
+[dependencies]
+metaguard-core = { path = "../metaguard-core" }
+metaguard-platform = { path = "../metaguard-platform" }
+metaguard-engines = { path = "../metaguard-engines" }
+serde_json.workspace = true
