@@ -6,142 +6,336 @@
     <title>MetaGuard</title>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111827'/%3E%3Ctext x='32' y='40' font-size='28' text-anchor='middle' fill='%2364d2f2'%3EMG%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111827'/%3E%3Ctext x='32' y='40' font-size='28' text-anchor='middle' fill='%23789ec8'%3EMG%3C/text%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <section id="mainView" class="view">
-      <div id="welcome" class="welcome">
-        <div class="card">
-          <div class="logo">MG</div>
-          <h1>MetaGuard</h1>
-          <p class="muted">Локальный просмотр и редактирование метаданных файлов</p>
-          <button id="openBtn" class="primary">Открыть файл</button>
-          <p id="welcomeError" class="error hidden"></p>
-          <p class="formats">
-            JPEG · PNG · TIFF · WebP · PDF · MP3 · FLAC · DOCX · XLSX · PPTX · DOC · XLS · PPT
-          </p>
+    <div id="app" class="app theme-system density-standard" data-theme="system">
+      <!-- Welcome / no-file state -->
+      <div id="welcome" class="welcome" aria-labelledby="welcomeTitle">
+        <div class="welcome-card">
+          <div class="welcome-icon" aria-hidden="true">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/>
+              <path d="M14 2v5h5"/>
+              <path d="M9 13h6M9 17h4"/>
+            </svg>
+          </div>
+          <h1 id="welcomeTitle" class="welcome-title">Открыть файл</h1>
+          <p class="welcome-text">Просматривайте, редактируйте и удаляйте метаданные локального файла.</p>
+          <button id="openBtn" class="btn btn-primary welcome-open">Открыть файл…</button>
+          <p class="welcome-shortcut"><kbd>Ctrl</kbd>+<kbd>O</kbd></p>
+          <p id="welcomeError" class="inline-error hidden" role="alert"></p>
+          <p class="welcome-formats">JPEG · PNG · TIFF · WebP · PDF · MP3 · FLAC · DOCX · XLSX · PPTX · DOC · XLS · PPT</p>
         </div>
       </div>
 
+      <!-- Workspace -->
       <div id="workspace" class="workspace hidden">
         <header class="app-header">
-          <div class="file-title">
-            <div id="fileName" class="file-name"></div>
-            <div id="filePath" class="file-path"></div>
+          <div class="file-identity">
+            <div class="file-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5"/>
+              </svg>
+            </div>
+            <div class="file-meta">
+              <div class="file-name-row">
+                <span id="fileName" class="file-name" title=""></span>
+                <span id="fileReadOnly" class="file-badge hidden">Только чтение</span>
+              </div>
+              <div id="fileSecondary" class="file-secondary"></div>
+            </div>
           </div>
-          <div class="header-right">
-            <span id="formatBadge" class="badge"></span>
-            <span id="capBadge" class="badge"></span>
-            <button id="openAnotherBtn" class="ghost">Другой файл</button>
-            <button id="closeBtn" class="icon" title="Закрыть файл">×</button>
+          <div class="header-actions">
+            <button id="openAnotherBtn" class="btn btn-secondary">
+              <svg class="btn-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Открыть…</span>
+            </button>
+
+          <button id="saveCopyBtn" class="btn btn-secondary" title="Сохранить копию файла">
+            <svg class="btn-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+              <path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>
+            </svg>
+            <span>Сохранить копию…</span>
+          </button>
+            <button id="cleanBtn" class="btn btn-secondary">
+              <svg class="btn-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M7 6l1 13h8l1-13"/></svg>
+              <span>Очистить…</span>
+            </button>
+            <div class="header-sep"></div>
+            <div class="menu-anchor">
+              <button id="overflowBtn" class="btn btn-icon" aria-haspopup="menu" aria-expanded="false" aria-label="Ещё" title="Ещё">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+              </button>
+              <div id="overflowMenu" class="menu hidden" role="menu" aria-label="Меню">
+                <button class="menu-item" role="menuitem" data-action="toggle-nav">
+                  <span class="menu-check" id="menuCheckNav">✓</span><span>Панель навигации</span>
+                </button>
+                <button class="menu-item" role="menuitem" data-action="toggle-inspector">
+                  <span class="menu-check" id="menuCheckInspector">✓</span><span>Инспектор</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-item" role="menuitem" data-action="reset-layout">
+                  <span class="menu-check"></span><span>Сбросить расположение</span>
+                </button>
+                <div class="menu-sep"></div>
+                <div class="menu-label">Тема</div>
+                <button class="menu-item" role="menuitemradio" aria-checked="true" data-action="theme-system">
+                  <span class="menu-check" id="menuThemeSystem">●</span><span>Системная</span>
+                </button>
+                <button class="menu-item" role="menuitemradio" aria-checked="false" data-action="theme-light">
+                  <span class="menu-check" id="menuThemeLight"></span><span>Светлая</span>
+                </button>
+                <button class="menu-item" role="menuitemradio" aria-checked="false" data-action="theme-dark">
+                  <span class="menu-check" id="menuThemeDark"></span><span>Тёмная</span>
+                </button>
+                <div class="menu-sep"></div>
+                <button class="menu-item" role="menuitem" data-action="close-file">
+                  <span class="menu-check"></span><span>Закрыть файл</span>
+                </button>
+              </div>
+            </div>
           </div>
         </header>
 
-        <nav id="menubar" class="menubar">
-          <div class="menu">
-            <button id="windowMenuBtn" class="menu-btn">Окна ▾</button>
-            <div id="windowMenu" class="menu-popup hidden">
-              <label><input type="checkbox" data-panel="panelTags" checked /> Метаданные</label>
-              <label
-                ><input type="checkbox" data-panel="panelSensitive" checked /> Чувствительные
-                данные</label
-              >
-              <label><input type="checkbox" data-panel="panelCleanup" checked /> Очистка</label>
-              <button id="resetLayoutBtn" class="menu-item">Сбросить расположение</button>
-            </div>
-          </div>
-          <span class="muted menu-hint">Панели можно перетаскивать за заголовок и изменять размер</span>
-        </nav>
+        <div id="workspaceBody" class="workspace-body">
+          <!-- Navigation -->
+          <aside id="navPanel" class="nav-panel" aria-label="Навигация">
+            <div class="nav-section-label">Метаданные</div>
+            <nav class="nav-list" aria-label="Группы">
+              <button class="nav-item active" data-nav="all">
+                <span class="nav-label">Все теги</span>
+                <span class="nav-count" id="navCountAll">0</span>
+              </button>
+              <div id="groupNav" class="group-nav"></div>
+            </nav>
+            <div class="nav-divider"></div>
+            <div class="nav-section-label">Обзор</div>
+            <nav class="nav-list">
+              <button class="nav-item" data-nav="__privacy__" id="navPrivacy">
+                <svg class="nav-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 2 4 5.5V11c0 5.25 3.4 9.15 8 10.5 4.6-1.35 8-5.25 8-10.5V5.5L12 2z"/></svg>
+                <span class="nav-label">Приватность</span>
+                <span class="nav-count" id="navCountPrivacy">0</span>
+              </button>
+            </nav>
+          </aside>
 
-        <div id="desktop" class="desktop">
-          <!-- Панель 1: список метаданных + редактирование -->
-          <section id="panelTags" class="panel panel-tags">
-            <div class="panel-title" data-drag="panelTags">
-              <span>Метаданные файла</span>
-              <span class="panel-tools">
-                <button class="panel-btn detach" data-view="main" title="Открыть отдельным окном">⧉</button>
-                <button class="panel-btn close-panel" data-panel="panelTags" title="Закрыть панель">×</button>
-              </span>
-            </div>
-            <div class="panel-body column">
-              <div class="toolbar">
-                <input
-                  id="search"
-                  type="search"
-                  placeholder="Поиск по тегам и значениям…"
-                  aria-label="Поиск по тегам"
-                />
-                <span id="tagCount" class="muted"></span>
-                <button id="addFieldBtn" class="ghost small">Добавить поле</button>
+          <div id="splitterNav" class="splitter" data-splitter="nav" role="separator" aria-orientation="vertical" aria-label="Изменить ширину навигации" tabindex="0"></div>
+          <!-- Center content -->
+          <main class="main-panel">
+            <!-- Metadata view -->
+            <div id="metadataView" class="content-view">
+              <div class="table-toolbar">
+                <div class="search-wrap">
+                  <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  <input id="search" type="search" class="search-input" placeholder="Поиск по тегам и значениям" aria-label="Поиск по тегам и значениям" />
+                  <button id="searchClear" class="search-clear hidden" aria-label="Очистить поиск" title="Очистить">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                  </button>
+                </div>
+                <div class="toolbar-right">
+                  <span id="filterIndicator" class="filter-indicator hidden"></span>
+                  <div class="menu-anchor">
+                    <button id="filterBtn" class="btn btn-ghost" aria-haspopup="menu" aria-expanded="false">
+                      <svg class="btn-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 5h16M7 12h10M10 19h4"/></svg>
+                      <span>Фильтр</span>
+                    </button>
+                    <div id="filterMenu" class="menu hidden" role="menu" aria-label="Фильтр">
+                      <button class="menu-item" role="menuitemradio" data-filter="all" aria-checked="true"><span class="menu-check" id="filterAll">●</span><span>Все поля</span></button>
+                      <button class="menu-item" role="menuitemradio" data-filter="writable" aria-checked="false"><span class="menu-check" id="filterWritable"></span><span>Только редактируемые</span></button>
+                      <button class="menu-item" role="menuitemradio" data-filter="readonly" aria-checked="false"><span class="menu-check" id="filterReadonly"></span><span>Только чтение</span></button>
+                      <div class="menu-sep"></div>
+                      <button class="menu-item" role="menuitemcheckbox" data-filter="sensitive" aria-checked="false"><span class="menu-check" id="filterSensitive"></span><span>Только чувствительные</span></button>
+                    </div>
+                  </div>
+                  <button id="addFieldBtn" class="btn btn-ghost">
+                    <svg class="btn-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    <span>Добавить поле</span>
+                  </button>
+                </div>
               </div>
-              <div class="table-wrap">
-                <table class="tags">
+
+              <div class="table-wrap" id="tableWrap" tabindex="0" aria-label="Таблица метаданных">
+                <table class="meta-table" id="metaTable">
                   <thead>
                     <tr>
-                      <th>Тег</th>
-                      <th>Значение (Enter — сохранить)</th>
-                      <th>Группа</th>
-                      <th>Запись</th>
-                      <th></th>
+                      <th class="col-marker" aria-label="Статус"></th>
+                      <th class="col-tag" data-sort="tag" aria-sort="none">
+                        <button class="th-btn" data-sort="tag">Тег <span class="sort-ind" aria-hidden="true"></span></button>
+                      </th>
+                      <th class="col-value" data-sort="value" aria-sort="none">
+                        <button class="th-btn" data-sort="value">Значение <span class="sort-ind" aria-hidden="true"></span></button>
+                      </th>
+                      <th class="col-group" data-sort="group" aria-sort="none">
+                        <button class="th-btn" data-sort="group">Группа <span class="sort-ind" aria-hidden="true"></span></button>
+                      </th>
+                      <th class="col-access" aria-label="Доступ"></th>
                     </tr>
                   </thead>
                   <tbody id="rows"></tbody>
                 </table>
-                <div id="empty" class="empty hidden">Ничего не найдено</div>
+                <div id="emptyState" class="empty-state hidden">
+                  <div class="empty-icon" aria-hidden="true">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                  </div>
+                  <div id="emptyTitle" class="empty-title">Нет подходящих тегов</div>
+                  <div id="emptyText" class="empty-text">Попробуйте изменить поиск или фильтр.</div>
+                  <button id="emptyClearBtn" class="btn btn-secondary btn-small">Сбросить фильтры</button>
+                </div>
               </div>
             </div>
-          </section>
 
-          <!-- Панель 2: чувствительные метаданные -->
-          <section id="panelSensitive" class="panel panel-sensitive">
-            <div class="panel-title" data-drag="panelSensitive">
-              <span>Чувствительные данные</span>
-              <span class="panel-tools">
-                <button class="panel-btn detach" data-view="sensitive" title="Открыть отдельным окном">⧉</button>
-                <button class="panel-btn close-panel" data-panel="panelSensitive" title="Закрыть панель">×</button>
-              </span>
-            </div>
-            <div class="panel-body">
-              <div class="sensitive-head-row">
-                <div id="sensitiveFile" class="file-path"></div>
-                <button id="sensitiveRefreshBtn" class="ghost small">Обновить</button>
+            <!-- Privacy view -->
+            <div id="privacyView" class="content-view hidden">
+              <div class="privacy-header">
+                <div>
+                  <h2 class="privacy-title">Проверка приватности</h2>
+                  <p id="privacySummary" class="privacy-summary"></p>
+                </div>
+                <button id="privacyRefreshBtn" class="btn btn-ghost" title="Обновить данные файла">
+                  <svg class="btn-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+                  <span>Обновить</span>
+                </button>
               </div>
-              <div id="sensitiveSummary" class="summary"></div>
-              <div id="sensitiveGroups" class="sensitive-groups"></div>
-              <p class="hint">
-                Геолокация, автор и даты могут раскрыть личность. Изменять теги можно в панели
-                «Метаданные файла».
-              </p>
+              <div id="privacyBody" class="privacy-body"></div>
+              <div class="privacy-footer">
+                <p class="privacy-caveat">Отсутствие обнаруженных чувствительных тегов не гарантирует анонимность файла. Содержимое файла и нераспознанные метаданные также могут раскрывать информацию.</p>
+                <div class="privacy-actions">
+                  <span id="privacySelectionInfo" class="muted-text"></span>
+                  <button id="privacyCleanBtn" class="btn btn-secondary">Очистить метаданные…</button>
+                </div>
+              </div>
             </div>
-          </section>
+          </main>
 
-          <!-- Панель 3: очистка (маленькое окошко) -->
-          <section id="panelCleanup" class="panel panel-cleanup">
-            <div class="panel-title" data-drag="panelCleanup">
-              <span>Очистка метаданных</span>
-              <span class="panel-tools">
-                <button class="panel-btn detach" data-view="cleanup" title="Открыть отдельным окном">⧉</button>
-                <button class="panel-btn close-panel" data-panel="panelCleanup" title="Закрыть панель">×</button>
-              </span>
+          <div id="splitterInspector" class="splitter" data-splitter="inspector" role="separator" aria-orientation="vertical" aria-label="Изменить ширину инспектора" tabindex="0"></div>
+
+          <!-- Inspector -->
+          <aside id="inspectorPanel" class="inspector-panel" aria-label="Инспектор">
+            <div class="inspector-header">
+              <span class="inspector-title">Инспектор</span>
+              <button id="inspectorCloseBtn" class="btn btn-icon btn-icon-small" aria-label="Скрыть инспектор" title="Скрыть инспектор">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
             </div>
-            <div class="panel-body">
-              <div id="cleanupFile" class="cleanup-file"></div>
-              <div id="cleanupWarnings" class="cleanup-warnings"></div>
-              <label class="check-row">
-                <input id="backupCheck" type="checkbox" checked />
-                <span>Резервная копия <code>*_original</code></span>
-              </label>
-              <button id="clearAllBtn" class="danger big">Очистить все метаданные</button>
-              <div id="cleanupResult" class="cleanup-result hidden"></div>
+            <div id="inspectorBody" class="inspector-body">
+              <div class="inspector-empty">
+                <p class="inspector-empty-text">Выберите тег, чтобы увидеть детали.</p>
+              </div>
             </div>
-          </section>
+          </aside>
+        </div>
+
+        <footer class="status-bar" aria-label="Строка состояния">
+          <div class="status-left">
+            <span id="statusMessage" class="status-message">Готово</span>
+          </div>
+          <div class="status-center">
+            <span id="statusCounts"></span>
+          </div>
+          <div class="status-right">
+            <span id="statusWrite" class="status-write"></span>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Cleanup modal -->
+      <div id="cleanupModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="cleanupTitle">
+        <div class="modal">
+          <div class="modal-header">
+            <h2 id="cleanupTitle" class="modal-title">Очистить метаданные</h2>
+            <button id="cleanupCloseBtn" class="btn btn-icon btn-icon-small" aria-label="Закрыть">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="modal-body">
+            <p class="modal-text">Файл будет очищен от метаданных. Это действие записывает изменения на диск.</p>
+            <div class="modal-field">
+              <div class="modal-label">Файл</div>
+              <div id="cleanupTarget" class="modal-target" title=""></div>
+            </div>
+            <div class="modal-field">
+              <div class="modal-label">Область</div>
+              <div class="modal-value">Все удаляемые метаданные</div>
+              <div class="modal-hint">Некоторые поля могут быть недоступны для удаления или восстановлены форматом файла.</div>
+            </div>
+            <label class="check-row">
+              <input id="cleanupBackupCheck" type="checkbox" checked />
+              <span>Создать резервную копию (<code>*_original</code>)</span>
+            </label>
+            <p id="cleanupNoBackupWarn" class="modal-warn hidden">Резервная копия не будет создана. Исходные метаданные может быть невозможно восстановить.</p>
+            <div id="cleanupResult" class="modal-result hidden" aria-live="polite"></div>
+          </div>
+          <div class="modal-footer">
+            <button id="cleanupCancelBtn" class="btn btn-secondary">Отмена</button>
+            <button id="cleanupConfirmBtn" class="btn btn-danger">Очистить файл</button>
+          </div>
         </div>
       </div>
-    </section>
 
-    <div id="toast" class="toast hidden" role="status"></div>
+      <!-- Add field modal -->
+      <div id="addModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="addTitle">
+        <div class="modal">
+          <div class="modal-header">
+            <h2 id="addTitle" class="modal-title">Добавить поле</h2>
+            <button id="addCloseBtn" class="btn btn-icon btn-icon-small" aria-label="Закрыть">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="modal-body">
+            <div class="modal-field">
+              <label class="modal-label" for="addGroup">Группа</label>
+              <input id="addGroup" class="text-input" type="text" list="groupSuggestions" placeholder="Например, EXIF" />
+              <datalist id="groupSuggestions">
+                <option value="EXIF"></option>
+                <option value="XMP"></option>
+                <option value="IPTC"></option>
+                <option value="GPS"></option>
+                <option value="PDF.Info"></option>
+                <option value="Office.Core"></option>
+                <option value="Office.Custom"></option>
+                <option value="AUDIO"></option>
+              </datalist>
+            </div>
+            <div class="modal-field">
+              <label class="modal-label" for="addName">Имя тега</label>
+              <input id="addName" class="text-input mono" type="text" placeholder="Например, Artist" />
+            </div>
+            <div class="modal-field">
+              <label class="modal-label" for="addValue">Значение</label>
+              <textarea id="addValue" class="text-input text-area" rows="3" placeholder="Значение"></textarea>
+            </div>
+            <p id="addError" class="inline-error hidden" role="alert"></p>
+          </div>
+          <div class="modal-footer">
+            <button id="addCancelBtn" class="btn btn-secondary">Отмена</button>
+            <button id="addConfirmBtn" class="btn btn-primary">Добавить</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Generic confirm modal (for delete) -->
+      <div id="confirmModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <div class="modal modal-small">
+          <div class="modal-header">
+            <h2 id="confirmTitle" class="modal-title">Подтверждение</h2>
+          </div>
+          <div class="modal-body">
+            <p id="confirmText" class="modal-text"></p>
+            <p id="confirmHint" class="modal-hint"></p>
+          </div>
+          <div class="modal-footer">
+            <button id="confirmCancelBtn" class="btn btn-secondary">Отмена</button>
+            <button id="confirmOkBtn" class="btn btn-danger">Удалить</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
     <script src="main.js"></script>
   </body>
 </html>

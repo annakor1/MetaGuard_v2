@@ -5,16 +5,16 @@ edition="2021"
 
 [lib]
 name="metaguard_lib"
-crate-type=["staticlib","cdylib","rlib"]
+crate-type= ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build={version="2"}
+tauri-build= {version="2", features = [] }
 
 [dependencies]
-tauri={version="2"}
+tauri= {version="2", features = [] }
 tauri-plugin-dialog="2"
-metaguard-core={path="../crates/metaguard-core"}
-metaguard-platform={path="../crates/metaguard-platform"}
-metaguard-engines={path="../crates/metaguard-engines"}
+metaguard-core= {path="../crates/metaguard-core"}
+metaguard-platform= {path="../crates/metaguard-platform"}
+metaguard-engines= {path="../crates/metaguard-engines"}
 
 [workspace]

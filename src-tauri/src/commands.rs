@@ -56,22 +56,29 @@ fn ensure_window(
 }
 
 #[tauri::command]
-pub fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let picked = app
         .dialog()
         .file()
         .add_filter(
-            "Files",
+            "Поддерживаемые файлы",
             &[
                 "jpg", "jpeg", "png", "tif", "tiff", "webp", "pdf", "mp3", "flac", "ogg", "wav",
                 "docx", "xlsx", "pptx", "doc", "xls", "ppt",
             ],
         )
+        .add_filter("Все файлы", &["*"])
         .blocking_pick_file();
-    Ok(picked
-        .and_then(|p| p.into_path().ok())
-        .map(|p| p.display().to_string()))
+    match picked {
+        None => Ok(None),
+        Some(p) => {
+            let path = p
+                .into_path()
+                .map_err(|e| format!("Не удалось получить путь к файлу: {e}"))?;
+            Ok(Some(path.display().to_string()))
+        }
+    }
 }
 
 /// Validate a file and notify every open view about it.
@@ -89,6 +96,39 @@ pub fn open_file_session(app: AppHandle, path: String) -> Result<String, String>
 }
 
 /// Open (or focus) a panel as a standalone OS window.
+#[tauri::command]
+pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let src = std::path::PathBuf::from(&source_path);
+    let default_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("copy");
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(default_name)
+        .blocking_save_file();
+    match picked {
+        None => Ok(None),
+        Some(p) => {
+            let dest = p
+                .into_path()
+                .map_err(|e| format!("Не удалось получить путь для сохранения: {e}"))?;
+            let src_canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
+            let dest_canonical = match std::fs::canonicalize(&dest) {
+                Ok(p) => p,
+                Err(_) => dest.clone(),
+            };
+            if src_canonical == dest_canonical {
+                return Err("Нельзя сохранить копию поверх исходного файла".to_string());
+            }
+            std::fs::copy(&src, &dest).map_err(|e| format!("Не удалось сохранить копию: {e}"))?;
+            Ok(Some(dest.display().to_string()))
+        }
+    }
+}
+
 #[tauri::command]
 pub fn open_companion_window(app: AppHandle, view: String) -> Result<(), String> {
     let (title, width, height) = match view.as_str() {

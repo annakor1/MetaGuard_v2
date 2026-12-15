@@ -36,6 +36,13 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
         false,
     ));
 
+    // XMP metadata (if present)
+    if let Some((xmp, truncated)) = read_xmp_metadata(&doc) {
+        let mut val = xmp;
+        if truncated { val.push_str("\n… [truncated]"); }
+        tags.push(make_tag("XMP", "Packet", val, false));
+    }
+
     Ok(tags)
 }
 
@@ -239,6 +246,52 @@ fn remove_info_keys(doc: &mut Document, preserve: &[String]) -> Result<(), AppEr
         }
     }
     Ok(())
+}
+
+fn read_xmp_metadata(doc: &Document) -> Option<(String, bool)> {
+    // Catalog -> /Metadata reference -> stream
+    let catalog_id = match doc.trailer.get(b"Root") {
+        Ok(Object::Reference(id)) => *id,
+        _ => return None,
+    };
+    let catalog = match doc.get_object(catalog_id) {
+        Ok(Object::Dictionary(d)) => d,
+        _ => return None,
+    };
+    let meta_obj = match catalog.get(b"Metadata") {
+        Ok(Object::Reference(id)) => doc.get_object(*id).ok()?,
+        Ok(obj) => obj,
+        _ => return None,
+    };
+    let stream = match meta_obj {
+        Object::Stream(s) => s,
+        _ => return None,
+    };
+    // XMP packets are commonly FlateDecode-compressed. Decode filters with a
+    // generous bound before showing the XML text.
+    let bytes = stream
+        .decompressed_content_with_limit(1024 * 1024)
+        .unwrap_or_else(|_| stream.content.clone());
+    // Try to decode as UTF-8/UTF-16-ish text; XMP is usually XML text.
+    let text = if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8(bytes.clone())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).to_string())
+    };
+    let trimmed = text.trim().trim_end_matches('\0').trim().to_string();
+    if trimmed.is_empty() { return None; }
+    let max_chars = 8000;
+    if trimmed.chars().count() > max_chars {
+        let s: String = trimmed.chars().take(max_chars).collect();
+        return Some((s, true));
+    }
+    Some((trimmed, false))
 }
 
 fn remove_xmp_metadata(doc: &mut Document) {

@@ -40,6 +40,7 @@ impl ReadService {
                 vec![Limitation::ReadOnlyFormat]
             },
         };
+        let fingerprint_clone = fingerprint.clone();
         let document = FileDescriptor {
             id: Uuid::new_v4(),
             path: probe.path.display().to_string(),
@@ -58,16 +59,34 @@ impl ReadService {
         let mut tags = engine_snapshot.tags;
         // Service fields are part of the editing list too — nothing is hidden.
         let file_group = TagGroup::new("File");
-        let service = [
-            ("FileName", document.display_name.clone()),
-            ("FilePath", document.path.clone()),
-            ("FileSize", document.size.to_string()),
-            ("Format", document.format.display_name.clone()),
-            ("MimeType", document.format.mime.clone()),
-            ("Engine", engine.id().to_string()),
+        let mut service = vec![
+            ("FileName".to_string(), document.display_name.clone()),
+            ("FilePath".to_string(), document.path.clone()),
+            ("FileSize".to_string(), document.size.to_string()),
+            ("Format".to_string(), document.format.display_name.clone()),
+            ("MimeType".to_string(), document.format.mime.clone()),
+            ("Engine".to_string(), engine.id().to_string()),
         ];
+        if let Some(ext) = probe.path.extension().and_then(|e| e.to_str()) {
+            service.push(("FileExtension".to_string(), ext.to_string()));
+        }
+        if let Ok(meta) = std::fs::metadata(&probe.path) {
+            if let Ok(modified) = meta.modified() {
+                service.push(("Modified".to_string(), format_system_time(modified)));
+            }
+            if let Ok(created) = meta.created() {
+                service.push(("Created".to_string(), format_system_time(created)));
+            }
+            if let Ok(accessed) = meta.accessed() {
+                service.push(("Accessed".to_string(), format_system_time(accessed)));
+            }
+            service.push(("ReadOnly".to_string(), if meta.permissions().readonly() { "Yes" } else { "No" }.to_string()));
+        }
+        service.push(("ModifiedNs".to_string(), fingerprint_clone.modified_ns.to_string()));
+        service.push(("QuickHash".to_string(), fingerprint_clone.quick_hash.clone()));
+
         for (name, value) in service {
-            tags.push(service_tag(&file_group, name, value));
+            tags.push(service_tag(&file_group, &name, value));
         }
         let groups = summarize(&tags);
         Ok(MetadataSnapshot {
@@ -115,6 +134,34 @@ impl ReadService {
             truncated: snapshot.truncated,
         }
     }
+}
+
+fn format_system_time(t: std::time::SystemTime) -> String {
+    use std::time::UNIX_EPOCH;
+    let dur = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d,
+        Err(e) => e.duration(),
+    };
+    // Simple UTC-ish ISO8601 without extra deps.
+    let secs = dur.as_secs() as i64;
+    // days since epoch
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let h = sod / 3600;
+    let m = (sod % 3600) / 60;
+    let s2 = sod % 60;
+    // civil date from days (algorithm from Howard Hinnant)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365*yoe + yoe/4 - yoe/100);
+    let mp = (5*doy + 2)/153;
+    let d = (doy - (153*mp+2)/5 + 1) as i64;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 } as i64;
+    let year = y + if mo <= 2 { 1 } else { 0 };
+    format!("{year:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s2:02} UTC")
 }
 
 fn service_tag(group: &TagGroup, name: &str, value: String) -> Tag {

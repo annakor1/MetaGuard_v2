@@ -1,1 +1,1 @@
-{"main":{"identifier":"main","description":"","local":true,"windows":["main","sensitive","cleanup"],"permissions":["core:default","dialog:default"]}}
+{"main":{"identifier":"main","description":"","local":true,"windows":["main","companion_main","companion_sensitive","companion_cleanup"],"permissions":["core:default","dialog:default"]}}

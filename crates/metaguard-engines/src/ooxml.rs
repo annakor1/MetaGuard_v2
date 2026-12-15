@@ -1,6 +1,6 @@
 use crate::make_tag;
 use metaguard_core::{AppError, FileProbe, Tag, TagChange, WriteReport};
-use quick_xml::events::{BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,11 +23,13 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     if let Some(xml) = read_entry(&mut zip, "docProps/app.xml")? {
         for (k, v) in parse_flat_xml(&xml)? {
             let name = local_name(&k);
-            // Skip noisy structural fields.
+            // Skip noisy structural fields that describe the package layout
+            // rather than user-facing document metadata.
             if matches!(name.as_str(), "HeadingPairs" | "TitlesOfParts" | "HLinks") {
                 continue;
             }
-            tags.push(make_tag("Office.App", &name, v, is_app_writable(&name)));
+            let writable = is_app_writable(&name);
+            tags.push(make_tag("Office.App", &name, v, writable));
         }
     }
     if let Some(xml) = read_entry(&mut zip, "docProps/custom.xml")? {
@@ -79,29 +81,32 @@ fn parse_flat_xml(xml: &str) -> Result<BTreeMap<String, String>, AppError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
-    let mut current: Option<String> = None;
-    let mut text = String::new();
+    // Only direct children of the root element are flat properties. Nested
+    // structures (HeadingPairs/TitlesOfParts vectors, etc.) used to overwrite
+    // `current` and leak their inner elements as bogus property names.
+    let mut stack: Vec<(String, String)> = Vec::new();
     let mut out = BTreeMap::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                current = Some(e.name().as_ref().to_string());
-                text.clear();
+                stack.push((e.name().as_ref().to_string(), String::new()));
             }
             Ok(Event::Text(e)) => {
-                if current.is_some() {
+                if let Some((_, text)) = stack.last_mut() {
                     text.push_str(e.as_ref());
                 }
             }
             Ok(Event::End(_)) => {
-                if let Some(k) = current.take() {
-                    let v = text.trim().to_string();
-                    if !v.is_empty() {
-                        out.insert(k, v);
+                if let Some((k, text)) = stack.pop() {
+                    if stack.len() == 1 {
+                        let v = text.trim().to_string();
+                        if !v.is_empty() {
+                            out.insert(k, v);
+                        }
                     }
-                    text.clear();
                 }
             }
+            Ok(Event::Empty(_)) => {}
             Ok(Event::Eof) => break,
             Err(e) => return Err(AppError::Parse(e.to_string())),
             _ => {}
@@ -447,6 +452,26 @@ fn set_flat_xml(xml: &str, target: &str, value: &str) -> Result<String, AppError
                 writer
                     .write_event(Event::End(e.to_owned()))
                     .map_err(|e| AppError::Parse(e.to_string()))?;
+            }
+            Ok(Event::Empty(e)) => {
+                let current_local = local_name(e.name().as_ref());
+                if current_local == target {
+                    let name = e.name().as_ref().to_string();
+                    writer
+                        .write_event(Event::Start(e.to_owned()))
+                        .map_err(|e| AppError::Parse(e.to_string()))?;
+                    writer
+                        .write_event(Event::Text(BytesText::new(value)))
+                        .map_err(|e| AppError::Parse(e.to_string()))?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(name)))
+                        .map_err(|e| AppError::Parse(e.to_string()))?;
+                    matched = true;
+                } else {
+                    writer
+                        .write_event(Event::Empty(e.to_owned()))
+                        .map_err(|e| AppError::Parse(e.to_string()))?;
+                }
             }
             Ok(Event::Eof) => break,
             Ok(e) => {

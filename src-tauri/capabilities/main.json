@@ -1,5 +1,5 @@
 {
   "identifier": "main",
-  "windows": ["main", "sensitive", "cleanup"],
+  "windows": ["main", "companion_main", "companion_sensitive", "companion_cleanup"],
   "permissions": ["core:default", "dialog:default"]
 }

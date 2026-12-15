@@ -8,19 +8,47 @@ use std::path::Path;
 
 pub fn read(probe: &FileProbe) -> Result<Vec<MgTag>, AppError> {
     let tagged = lofty::read_from_path(&probe.path).map_err(|e| AppError::Parse(e.to_string()))?;
-    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
-        return Ok(Vec::new());
-    };
     let mut tags = Vec::new();
-    for item in tag.items() {
-        let name = format!("{:?}", item.key());
-        let value = item
-            .value()
-            .text()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{:?}", item.value()));
-        tags.push(make_tag("AUDIO", &name, value, key_for(&name).is_some()));
+
+    // The primary tag container is the one our writer edits, so its items keep
+    // the canonical `AUDIO:<name>` reference. Secondary containers are exposed
+    // read-only so that viewing shows them without creating ambiguous,
+    // unwritable duplicates of the same tag name.
+    let mut seen = std::collections::HashSet::new();
+    let primary_type = tagged.primary_tag_type();
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        for item in tag.items() {
+            let name = format!("{:?}", item.key());
+            let value = item
+                .value()
+                .text()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{:?}", item.value()));
+            if seen.insert(name.clone()) {
+                tags.push(make_tag("AUDIO", &name, value, key_for(&name).is_some()));
+            }
+        }
     }
+    for tag in tagged.tags() {
+        if tag.tag_type() == primary_type {
+            continue;
+        }
+        let tag_name = format!("{:?}", tag.tag_type());
+        let group = format!("AUDIO.{tag_name}");
+        for item in tag.items() {
+            let name = format!("{:?}", item.key());
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let value = item
+                .value()
+                .text()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{:?}", item.value()));
+            tags.push(make_tag(&group, &name, value, false));
+        }
+    }
+
     // Basic file-level info
     let props = tagged.properties();
     tags.push(make_tag(

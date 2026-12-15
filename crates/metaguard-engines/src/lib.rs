@@ -53,7 +53,9 @@ impl ReadEngine for LibraryEngine {
         let writable = matches!(
             f.id.as_str(),
             "jpeg"
+                | "png"
                 | "tiff"
+                | "webp"
                 | "mp3"
                 | "flac"
                 | "ogg"
