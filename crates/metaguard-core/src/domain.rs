@@ -216,7 +216,7 @@ pub struct ChangeSet {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TagChange {
     Set {
         engine_ref: String,

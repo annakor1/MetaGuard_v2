@@ -785,7 +785,13 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
         match change {
             TagChange::Set { engine_ref, value } => {
                 let name = tag_name(engine_ref);
-                let tag = tag_from_name(name, value).ok_or(AppError::ReadOnlyFormat)?;
+                let tag = tag_from_name(name, value).ok_or_else(|| {
+                    if catalog().contains_key(name) {
+                        AppError::Parse(format!("invalid EXIF value for {name}: {value}"))
+                    } else {
+                        AppError::ReadOnlyFormat
+                    }
+                })?;
                 metadata.set_tag(tag);
                 applied += 1;
             }

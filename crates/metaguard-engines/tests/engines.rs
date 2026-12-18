@@ -81,6 +81,79 @@ fn jpeg_set_and_delete_artist() {
 }
 
 #[test]
+fn jpeg_edit_numeric_field_and_invalid_value_error() {
+    let path = temp_copy("sample.jpg");
+    apply(
+        &path,
+        vec![TagChange::Set {
+            engine_ref: "EXIF:XResolution".into(),
+            value: "300".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    let xres = snap
+        .tags
+        .iter()
+        .find(|t| t.key.name == "XResolution")
+        .unwrap();
+    assert!(xres.value.display().starts_with("300"));
+
+    let snap = snapshot(&path);
+    let err = WriteService::apply(
+        &snap,
+        &[TagChange::Set {
+            engine_ref: "EXIF:XResolution".into(),
+            value: "not-a-number".into(),
+        }],
+        &LibraryEngine::new(),
+        &LibraryEngine::new(),
+        &PlatformFs,
+        &ApplyOptions { backup: false },
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "E_PARSE");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ooxml_delete_all_keeps_valid_zip() {
+    let path = temp_copy("sample.docx");
+    apply(
+        &path,
+        vec![TagChange::DeleteAll {
+            scope: DeleteScope::default(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(!snap.tags.iter().any(|t| t.writable));
+    let file = fs::File::open(&path).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    assert!(zip.by_name("docProps/custom.xml").is_ok());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ooxml_rename_core_field_stays_in_core() {
+    let path = temp_copy("sample.docx");
+    apply(
+        &path,
+        vec![TagChange::Rename {
+            engine_ref: "Office.Core:title".into(),
+            new_name: "subject".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.group.as_str() == "Office.Core"
+            && t.key.name == "subject"
+            && t.value.display() == "Old Title"));
+    assert!(!snap.tags.iter().any(|t| t.key.name == "title"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn ooxml_set_core_property_and_custom() {
     let path = temp_copy("sample.docx");
     apply(

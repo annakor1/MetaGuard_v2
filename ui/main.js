@@ -118,7 +118,9 @@ function isTechnicalValue(tag) {
 }
 
 function tagId(tag) {
-  return tag?.id || `${tag?.key?.group || ""}:${tag?.key?.name || ""}:${tag?.key?.index ?? 0}`;
+  // Backend generates a fresh UUID per snapshot; use the stable tag coordinates
+  // so selections/focus survive reloads after edits and deletions.
+  return `${tag?.key?.group || ""}:${tag?.key?.name || ""}:${tag?.key?.index ?? 0}`;
 }
 
 function esc(text) {

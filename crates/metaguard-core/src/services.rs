@@ -226,17 +226,33 @@ impl WriteService {
         }
         validate(snapshot, changes)?;
         let temp = fs.temp_path(&path)?;
-        engine.write(&path, &temp, changes)?;
+        if let Err(e) = engine.write(&path, &temp, changes) {
+            let _ = fs.remove(&temp);
+            return Err(e);
+        }
         if let Err(e) = verify(&temp, changes, reader, fs) {
             let _ = fs.remove(&temp);
             return Err(e);
         }
+        // Keep the original file permissions on the replacement copy.
+        if let (Ok(meta), Ok(_)) = (std::fs::metadata(&path), std::fs::metadata(&temp)) {
+            let _ = std::fs::set_permissions(&temp, meta.permissions());
+        }
         let backup = if options.backup {
-            Some(create_backup(&path, fs)?)
+            match create_backup(&path, fs) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    let _ = fs.remove(&temp);
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
-        fs.replace(&temp, &path)?;
+        if let Err(e) = fs.replace(&temp, &path) {
+            let _ = fs.remove(&temp);
+            return Err(e);
+        }
         match verify(&path, changes, reader, fs) {
             Ok(warnings) => Ok(ApplyResult {
                 applied: changes.len(),
@@ -245,7 +261,8 @@ impl WriteService {
             }),
             Err(e) => {
                 if let Some(b) = &backup {
-                    let _ = fs.replace(b, &path);
+                    // Restore the original bytes while keeping the backup file available.
+                    let _ = fs.copy(b, &path);
                 }
                 Err(e)
             }

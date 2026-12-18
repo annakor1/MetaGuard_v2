@@ -57,6 +57,30 @@ fn probe_fingerprint_is_stable_and_detects_change() {
 }
 
 #[test]
+fn copy_file_atomic_copies_and_refuses_overwriting_source() {
+    let dir = tmpdir("copy");
+    let src = dir.join("photo.jpg");
+    let dst = dir.join("copy.jpg");
+    fs::copy(fixture(), &src).unwrap();
+    let original = fs::read(&src).unwrap();
+
+    metaguard_platform::copy_file_atomic(&src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), original);
+    assert_eq!(fs::read(&src).unwrap(), original);
+
+    // Overwriting through an already existing destination is allowed.
+    fs::write(&dst, b"old").unwrap();
+    metaguard_platform::copy_file_atomic(&src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), original);
+
+    // Copying onto itself must never truncate the source.
+    assert!(metaguard_platform::copy_file_atomic(&src, &src).is_err());
+    assert_eq!(fs::read(&src).unwrap(), original);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn platform_fs_copy_replace_remove_roundtrip() {
     let dir = tmpdir("ops");
     let src = dir.join("src.jpg");

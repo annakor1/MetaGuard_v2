@@ -107,16 +107,17 @@ pub fn open_file_session(app: AppHandle, path: String) -> Result<String, String>
 pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     eprintln!("[MG][save_copy_as] source={source_path}");
-    let src = std::path::PathBuf::from(&source_path);
+    let src = metaguard_platform::validate_user_path(&source_path)
+        .map_err(|e| format!("{}: {e}", e.code()))?;
     let default_name = src
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("copy");
-    let picked = app
-        .dialog()
-        .file()
-        .set_file_name(default_name)
-        .blocking_save_file();
+    let mut dialog = app.dialog().file().set_file_name(default_name);
+    if let Some(parent) = src.parent() {
+        dialog = dialog.set_directory(parent);
+    }
+    let picked = dialog.blocking_save_file();
     eprintln!("[MG][save_copy_as] диалог вернул: {}", picked.as_ref().map(|p| p.to_string()).unwrap_or_else(|| "None".into()));
     match picked {
         None => Ok(None),
@@ -124,15 +125,8 @@ pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<
             let dest = p
                 .into_path()
                 .map_err(|e| format!("Не удалось получить путь для сохранения: {e}"))?;
-            let src_canonical = std::fs::canonicalize(&src).map_err(|e| e.to_string())?;
-            let dest_canonical = match std::fs::canonicalize(&dest) {
-                Ok(p) => p,
-                Err(_) => dest.clone(),
-            };
-            if src_canonical == dest_canonical {
-                return Err("Нельзя сохранить копию поверх исходного файла".to_string());
-            }
-            std::fs::copy(&src, &dest).map_err(|e| format!("Не удалось сохранить копию: {e}"))?;
+            metaguard_platform::copy_file_atomic(&src, &dest)
+                .map_err(|e| format!("Не удалось сохранить копию: {e}"))?;
             Ok(Some(dest.display().to_string()))
         }
     }

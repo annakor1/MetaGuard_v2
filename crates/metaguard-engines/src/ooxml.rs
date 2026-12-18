@@ -211,27 +211,34 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
         .any(|c| matches!(c, TagChange::DeleteAll { .. }));
 
     if has_delete_all {
+        let scope = changes
+            .iter()
+            .find_map(|c| match c {
+                TagChange::DeleteAll { scope } => Some(scope.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
         if let Some(ref mut x) = core {
-            *x = clear_flat_xml(x, &[])?;
+            *x = clear_flat_xml(x, &scope.preserve)?;
             applied += 1;
         }
         if let Some(ref mut x) = app {
-            *x = clear_flat_xml(x, &[])?;
+            *x = clear_flat_xml(x, &scope.preserve)?;
             applied += 1;
         }
-        // Drop custom properties entirely.
-        custom = None;
+        // Keep an empty custom.xml part so the package relationships stay valid.
+        custom = Some(default_custom_xml());
     } else {
         for change in changes {
             match change {
                 TagChange::Set { engine_ref, value } => {
                     if let Some(name) = engine_ref.strip_prefix("Office.Core:") {
                         let x = core.get_or_insert_with(default_core_xml);
-                        *x = set_flat_xml(x, name, value)?;
+                        *x = set_flat_xml(x, name, value, true)?;
                         applied += 1;
                     } else if let Some(name) = engine_ref.strip_prefix("Office.App:") {
                         let x = app.get_or_insert_with(default_app_xml);
-                        *x = set_flat_xml(x, name, value)?;
+                        *x = set_flat_xml(x, name, value, true)?;
                         applied += 1;
                     } else if let Some(name) = engine_ref.strip_prefix("Office.Custom:") {
                         let x = custom.get_or_insert_with(default_custom_xml);
@@ -260,7 +267,7 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 TagChange::SetCustom { group, name, value } => {
                     if group == "Office.Core" {
                         let x = core.get_or_insert_with(default_core_xml);
-                        match set_flat_xml(x, name, value) {
+                        match set_flat_xml(x, name, value, is_core_writable(name)) {
                             Ok(updated) => *x = updated,
                             Err(_) => {
                                 // Unknown core property: keep it as a custom property.
@@ -270,7 +277,7 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                         }
                     } else if group == "Office.App" {
                         let x = app.get_or_insert_with(default_app_xml);
-                        match set_flat_xml(x, name, value) {
+                        match set_flat_xml(x, name, value, is_app_writable(name)) {
                             Ok(updated) => *x = updated,
                             Err(_) => {
                                 let x = custom.get_or_insert_with(default_custom_xml);
@@ -287,22 +294,35 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                     engine_ref,
                     new_name,
                 } => {
-                    let old_name = engine_ref.rsplit(':').next().unwrap_or(engine_ref);
                     let value = source_value(source, engine_ref)
                         .ok_or_else(|| AppError::Parse(format!("field not found: {engine_ref}")))?;
-                    if engine_ref.starts_with("Office.Core:") {
+                    if let Some(rest) = engine_ref.strip_prefix("Office.Core:") {
                         if let Some(ref mut x) = core {
-                            *x = delete_flat_xml(x, old_name)?;
+                            *x = delete_flat_xml(x, rest)?;
+                            if is_core_writable(new_name) {
+                                *x = set_flat_xml(x, new_name, &value, true)?;
+                            } else {
+                                let c = custom.get_or_insert_with(default_custom_xml);
+                                *c = set_custom_property(c, new_name, &value)?;
+                            }
                         }
-                    } else if engine_ref.starts_with("Office.App:") {
+                    } else if let Some(rest) = engine_ref.strip_prefix("Office.App:") {
                         if let Some(ref mut x) = app {
-                            *x = delete_flat_xml(x, old_name)?;
+                            *x = delete_flat_xml(x, rest)?;
+                            if is_app_writable(new_name) {
+                                *x = set_flat_xml(x, new_name, &value, true)?;
+                            } else {
+                                let c = custom.get_or_insert_with(default_custom_xml);
+                                *c = set_custom_property(c, new_name, &value)?;
+                            }
                         }
-                    } else if let Some(ref mut x) = custom {
-                        *x = delete_custom_property(x, old_name)?;
+                    } else if let Some(rest) = engine_ref.strip_prefix("Office.Custom:") {
+                        if let Some(ref mut x) = custom {
+                            *x = delete_custom_property(x, rest)?;
+                        }
+                        let c = custom.get_or_insert_with(default_custom_xml);
+                        *c = set_custom_property(c, new_name, &value)?;
                     }
-                    let x = custom.get_or_insert_with(default_custom_xml);
-                    *x = set_custom_property(x, new_name, &value)?;
                     applied += 1;
                 }
                 TagChange::DeleteAll { .. } => {}
@@ -412,7 +432,12 @@ fn write_zip_entry(
     out.write_all(data).map_err(|e| AppError::Io(e.to_string()))
 }
 
-fn set_flat_xml(xml: &str, target: &str, value: &str) -> Result<String, AppError> {
+fn set_flat_xml(
+    xml: &str,
+    target: &str,
+    value: &str,
+    allow_create: bool,
+) -> Result<String, AppError> {
     // Rebuild XML: replace text of matching element, or insert before closing root.
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -483,13 +508,32 @@ fn set_flat_xml(xml: &str, target: &str, value: &str) -> Result<String, AppError
         }
         buf.clear();
     }
+    let mut out = String::from_utf8(writer.into_inner().into_inner())
+        .map_err(|e| AppError::Parse(e.to_string()))?;
     if !matched {
-        return Err(AppError::Parse(format!(
-            "OOXML property not found: {target}"
-        )));
+        if !allow_create {
+            return Err(AppError::Parse(format!(
+                "OOXML property not found: {target}"
+            )));
+        }
+        let prefix = match target {
+            "title" | "subject" | "creator" | "description" => "dc:",
+            "keywords" | "lastModifiedBy" | "revision" | "category" | "contentStatus" => "cp:",
+            _ => "",
+        };
+        let elem = format!(
+            "<{prefix}{target}>{}</{prefix}{target}>",
+            xml_escape(value)
+        );
+        if let Some(pos) = out.rfind("</") {
+            out.insert_str(pos, &elem);
+        } else {
+            return Err(AppError::Parse(format!(
+                "OOXML property container not found: {target}"
+            )));
+        }
     }
-    let out = writer.into_inner().into_inner();
-    String::from_utf8(out).map_err(|e| AppError::Parse(e.to_string()))
+    Ok(out)
 }
 
 fn delete_flat_xml(xml: &str, target: &str) -> Result<String, AppError> {
@@ -552,7 +596,7 @@ fn delete_flat_xml(xml: &str, target: &str) -> Result<String, AppError> {
     String::from_utf8(out).map_err(|e| AppError::Parse(e.to_string()))
 }
 
-fn clear_flat_xml(xml: &str, preserve: &[&str]) -> Result<String, AppError> {
+fn clear_flat_xml(xml: &str, preserve: &[String]) -> Result<String, AppError> {
     // Remove text content of leaf elements except preserved ones.
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -609,12 +653,45 @@ fn default_custom_xml() -> String {
     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"></Properties>"#.to_string()
 }
 
+fn next_custom_pid(xml: &str) -> u32 {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut max_pid = 1u32;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()) == "property" {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "pid" {
+                            if let Ok(v) = a
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .trim()
+                                .parse::<u32>()
+                            {
+                                max_pid = max_pid.max(v);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    max_pid + 1
+}
+
 fn set_custom_property(xml: &str, name: &str, value: &str) -> Result<String, AppError> {
     // Simple approach: if exists delete then append.
     let without = delete_custom_property(xml, name)?;
+    let pid = next_custom_pid(&without);
     // insert before </Properties>
     let prop = format!(
-        r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="{}"><vt:lpwstr>{}</vt:lpwstr></property>"#,
+        r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="{}" name="{}"><vt:lpwstr>{}</vt:lpwstr></property>"#,
+        pid,
         xml_escape(name),
         xml_escape(value)
     );
