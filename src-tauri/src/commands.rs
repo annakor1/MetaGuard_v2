@@ -58,6 +58,7 @@ fn ensure_window(
 #[tauri::command]
 pub async fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
+    eprintln!("[MG][open_file_dialog] вызван, открываю диалог выбора файла…");
     let picked = app
         .dialog()
         .file()
@@ -71,11 +72,15 @@ pub async fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, S
         .add_filter("Все файлы", &["*"])
         .blocking_pick_file();
     match picked {
-        None => Ok(None),
+        None => {
+            eprintln!("[MG][open_file_dialog] диалог закрыт без выбора (None)");
+            Ok(None)
+        }
         Some(p) => {
             let path = p
                 .into_path()
                 .map_err(|e| format!("Не удалось получить путь к файлу: {e}"))?;
+            eprintln!("[MG][open_file_dialog] выбран файл: {}", path.display());
             Ok(Some(path.display().to_string()))
         }
     }
@@ -86,12 +91,14 @@ pub async fn open_file_dialog(app: tauri::AppHandle) -> Result<Option<String>, S
 /// are opened on demand through `open_companion_window`.
 #[tauri::command]
 pub fn open_file_session(app: AppHandle, path: String) -> Result<String, String> {
+    eprintln!("[MG][open_file_session] path={path}");
     let snap = snapshot(&path)?;
     let canonical = snap.document.path.clone();
 
     set_current_path(canonical.clone());
     app.emit(FILE_OPENED_EVENT, canonical.clone())
         .map_err(|e| e.to_string())?;
+    eprintln!("[MG][open_file_session] OK, canonical={canonical}, событие отправлено");
     Ok(canonical)
 }
 
@@ -99,6 +106,7 @@ pub fn open_file_session(app: AppHandle, path: String) -> Result<String, String>
 #[tauri::command]
 pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
+    eprintln!("[MG][save_copy_as] source={source_path}");
     let src = std::path::PathBuf::from(&source_path);
     let default_name = src
         .file_name()
@@ -109,6 +117,7 @@ pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<
         .file()
         .set_file_name(default_name)
         .blocking_save_file();
+    eprintln!("[MG][save_copy_as] диалог вернул: {}", picked.as_ref().map(|p| p.to_string()).unwrap_or_else(|| "None".into()));
     match picked {
         None => Ok(None),
         Some(p) => {
@@ -131,6 +140,7 @@ pub async fn save_copy_as(app: AppHandle, source_path: String) -> Result<Option<
 
 #[tauri::command]
 pub fn open_companion_window(app: AppHandle, view: String) -> Result<(), String> {
+    eprintln!("[MG][open_companion_window] view={view}");
     let (title, width, height) = match view.as_str() {
         "sensitive" => ("MetaGuard — конфиденциальные данные", 780.0, 620.0),
         "cleanup" => ("MetaGuard — очистка метаданных", 520.0, 420.0),
@@ -150,17 +160,26 @@ pub fn open_companion_window(app: AppHandle, view: String) -> Result<(), String>
 /// Lets a window that starts later pick up the already opened file.
 #[tauri::command]
 pub fn get_current_file() -> Option<String> {
-    current_path()
+    let cur = current_path();
+    eprintln!("[MG][get_current_file] → {cur:?}");
+    cur
 }
 
 #[tauri::command]
 pub fn probe_document(path: String) -> Result<FileDescriptor, String> {
+    eprintln!("[MG][probe_document] path={path}");
     Ok(snapshot(&path)?.document)
 }
 
 #[tauri::command]
 pub fn load_tags(path: String) -> Result<Vec<Tag>, String> {
-    Ok(snapshot(&path)?.tags)
+    eprintln!("[MG][load_tags] path={path}");
+    let tags = Ok(snapshot(&path)?.tags);
+    match &tags {
+        Ok(t) => eprintln!("[MG][load_tags] получено {} тегов", t.len()),
+        Err(e) => eprintln!("[MG][load_tags] ошибка: {e}"),
+    }
+    tags
 }
 
 #[tauri::command]
@@ -170,6 +189,7 @@ pub fn apply_changes(
     changes: Vec<TagChange>,
     backup: bool,
 ) -> Result<ApplyResult, String> {
+    eprintln!("[MG][apply_changes] path={path}, backup={backup}, операций={}", changes.len());
     let snap = snapshot(&path)?;
     let engine = LibraryEngine::new();
     let fs = metaguard_platform::PlatformFs;

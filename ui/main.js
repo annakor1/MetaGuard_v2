@@ -3,20 +3,37 @@
  * - No backend changes, no fake write semantics
  */
 const $ = (id) => document.getElementById(id);
+const MGD = (...args) => { try { (window.MGDebug?.log || console.log).apply(null, ["UI", ...args]); } catch {} };
+function wrapInvoke(fn) {
+  if (typeof fn !== "function") return fn;
+  return async (cmd, args, opts) => {
+    const t0 = performance.now();
+    MGD("→ invoke", cmd, args ?? {});
+    try {
+      const r = await fn(cmd, args, opts);
+      MGD(`✓ invoke ${cmd} (${Math.round(performance.now() - t0)}ms)`);
+      return r;
+    } catch (e) {
+      MGD(`✗ invoke ${cmd} (${Math.round(performance.now() - t0)}ms) ОШИБКА:`, String(e?.message || e));
+      throw e;
+    }
+  };
+}
 function getTauri() { return window.__TAURI__ || null; }
 function getInvoke() { return getTauri()?.core?.invoke || null; }
 function getListen() { return getTauri()?.event?.listen || null; }
 function hasTauri() { return typeof getInvoke() === "function"; }
 let tauri = getTauri();
-let invoke = getInvoke();
+let invoke = wrapInvoke(getInvoke());
 let listen = getListen();
-let isTauri = hasTauri();
+let mgIsTauri = hasTauri();
 function refreshTauri() {
   tauri = getTauri();
-  invoke = getInvoke();
+  invoke = wrapInvoke(getInvoke());
   listen = getListen();
-  isTauri = hasTauri();
-  return isTauri;
+  mgIsTauri = hasTauri();
+  MGD("refreshTauri: mgIsTauri =", mgIsTauri, "| invoke =", typeof invoke, "| listen =", typeof listen, "| __TAURI__ =", !!window.__TAURI__);
+  return mgIsTauri;
 }
 
 const params = new URLSearchParams(location.search);
@@ -174,8 +191,9 @@ function showWelcomeError(message) {
 /* ---------- File operations ---------- */
 async function loadFile(path, opts = {}) {
   if (!path) return;
+  MGD("loadFile:", path, "keepSelection:", opts.keepSelection === true);
   refreshTauri();
-  if (!isTauri) {
+  if (!mgIsTauri) {
     if (window.__TAURI__) {
       showWelcomeError("Tauri API недоступна (invoke не найден). Перезапустите приложение.");
       return;
@@ -238,9 +256,10 @@ function resetViewState() {
 }
 
 async function saveCopyAs() {
+  MGD("saveCopyAs: старт");
   refreshTauri();
   if (!state.path) { showToast("Сначала откройте файл", true); return; }
-  if (!isTauri) { showToast("Сохранение копии доступно в desktop-приложении (Tauri).", true); return; }
+  if (!mgIsTauri) { showToast("Сохранение копии доступно в desktop-приложении (Tauri).", true); return; }
   try {
     setStatus("Сохранение копии…", "busy");
     const saved = await invoke("save_copy_as", { sourcePath: state.path });
@@ -255,13 +274,16 @@ async function saveCopyAs() {
 }
 
 async function openFile() {
+  MGD("openFile: старт, mgIsTauri =", mgIsTauri, "| __TAURI__ =", !!window.__TAURI__);
   refreshTauri();
-  if (!isTauri) {
+  if (!mgIsTauri) {
     if (window.__TAURI__) {
+      MGD("openFile: __TAURI__ есть, но invoke не найден → ошибка");
       showWelcomeError("Tauri API недоступна (invoke не найден). Перезапустите приложение.");
       setStatus("Ошибка", "error");
       return;
     }
+    MGD("openFile: Tauri нет → демо-режим");
     return demo();
   }
   try {
@@ -909,7 +931,7 @@ async function copyToClipboard(text, okMessage) {
 }
 /* ---------- Mutations (P0: immediate writes, truthful labels) ---------- */
 async function commitTagEdit(tag, newValue, inputEl) {
-  if (!state.path || !isTauri) {
+  if (!state.path || !mgIsTauri) {
     showToast("Демо-режим: изменение не сохранено", true);
     if (inputEl) inputEl.value = inputEl.dataset.original || "";
     return;
@@ -970,7 +992,7 @@ async function deleteSelectedTags() {
 }
 
 async function runDelete(tags) {
-  if (!state.path || !isTauri) { showToast("Демо-режим: удаление не выполнено", true); return; }
+  if (!state.path || !mgIsTauri) { showToast("Демо-режим: удаление не выполнено", true); return; }
   if (state.busy) return;
   state.busy = true;
   setStatus("Удаление…", "busy");
@@ -995,6 +1017,7 @@ async function runDelete(tags) {
 }
 /* ---------- Add field modal ---------- */
 function openAddModal() {
+  MGD("openAddModal: старт");
   if (!state.path) return;
   $("addGroup").value = guessDefaultGroup();
   $("addName").value = "";
@@ -1030,7 +1053,7 @@ async function submitAddField() {
   if (!group) { err.textContent = "Укажите группу."; err.classList.remove("hidden"); $("addGroup").focus(); return; }
   if (!name) { err.textContent = "Укажите имя тега."; err.classList.remove("hidden"); $("addName").focus(); return; }
   if (!state.path) return;
-  if (!isTauri) { showToast("Демо-режим: поле не добавлено", true); return; }
+  if (!mgIsTauri) { showToast("Демо-режим: поле не добавлено", true); return; }
   if (state.busy) return;
 
   state.busy = true;
@@ -1057,6 +1080,7 @@ async function submitAddField() {
 
 /* ---------- Cleanup modal ---------- */
 function openCleanupModal() {
+  MGD("openCleanupModal: старт, doc =", state.doc?.displayName);
   if (!state.doc) return;
   $("cleanupTarget").textContent = state.doc.path || state.doc.displayName || "";
   $("cleanupTarget").title = state.doc.path || "";
@@ -1076,7 +1100,7 @@ function closeCleanupModal() {
 
 async function runCleanup() {
   if (!state.path || !state.doc) return;
-  if (!isTauri) { showToast("Демо-режим: очистка не выполнена", true); return; }
+  if (!mgIsTauri) { showToast("Демо-режим: очистка не выполнена", true); return; }
   if (state.busy) return;
 
   const backup = $("cleanupBackupCheck").checked;
@@ -1286,7 +1310,7 @@ async function renameTagPrompt(tag) {
   const current = tag.key?.name || "";
   const newName = window.prompt("Новое название поля:", current);
   if (!newName || newName === current) return;
-  if (!isTauri) { showToast("Демо-режим: переименование не выполнено", true); return; }
+  if (!mgIsTauri) { showToast("Демо-режим: переименование не выполнено", true); return; }
   if (state.busy) return;
   state.busy = true;
   setStatus("Переименование…", "busy");
@@ -1666,13 +1690,16 @@ function applyStandaloneMode() {
 }
 
 async function init() {
+  MGD("init: старт");
   try {
   refreshTauri();
+  MGD("init: bindStatic…");
   bindStatic();
   initSplitters();
   applyTheme(state.theme);
   applyStandaloneMode();
   applyLayout();
+  MGD("init: UI инициализирован, theme =", state.theme);
 
   // default panel state based on width
   if (isMedium()) {
@@ -1684,21 +1711,25 @@ async function init() {
   }
   applyLayout();
 
-  if (isTauri && typeof listen === "function") {
+  if (mgIsTauri && typeof listen === "function") {
     try {
-      await listen(EVENT_FILE_OPENED, (e) => { loadFile(e.payload).catch(console.error); });
-      await listen(EVENT_FILE_UPDATED, (e) => { loadFile(e.payload).catch(console.error); });
+      await listen(EVENT_FILE_OPENED, (e) => { MGD("событие file-opened:", e.payload); loadFile(e.payload).catch(console.error); });
+      await listen(EVENT_FILE_UPDATED, (e) => { MGD("событие file-updated:", e.payload); loadFile(e.payload).catch(console.error); });
+      MGD("init: слушатели событий установлены");
     } catch (e) {
       console.warn("event listen failed", e);
+      MGD("❌ init: listen не удалось:", String(e?.message || e));
     }
     try {
       const path = await invoke("get_current_file");
+      MGD("init: get_current_file →", path);
       if (path) await loadFile(path);
     } catch {
       // no current file
     }
   } else {
     // Browser/demo mode
+    MGD("init: mgIsTauri=false → демо-режим");
     demo();
   }
 
@@ -1709,7 +1740,9 @@ async function init() {
   }
 
   render();
+  MGD("init: завершён");
   } catch (e) {
+    MGD("❌ init ОШИБКА:", String(e?.message || e), e?.stack ? String(e.stack).split("\n").slice(0, 4).join("\n") : "");
     console.error("MetaGuard init failed", e);
     try {
       const el = document.getElementById('welcomeError');
@@ -1720,6 +1753,7 @@ async function init() {
 }
 
 function demo() {
+  MGD("demo(): вход в демо-режим (браузер без Tauri)");
   resetViewState();
   state.doc = {
     displayName: "photo.jpg",
@@ -1743,4 +1777,6 @@ function demo() {
   render();
 }
 
+window.__MG_MAIN_OK = true;
+MGD("main.js: код выполнен полностью, вызов init()");
 init();
