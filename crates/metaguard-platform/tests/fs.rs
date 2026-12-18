@@ -4,7 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/sample.jpg")
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    for name in ["sample.jpg", "IMG_20260119_093034.jpg", "IMG_20260102_155227.jpg"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    dir.join("sample.jpg")
 }
 
 fn tmpdir(name: &str) -> PathBuf {

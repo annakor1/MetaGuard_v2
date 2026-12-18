@@ -3,6 +3,8 @@ use lopdf::{Document, Object, ObjectId};
 use metaguard_core::{AppError, FileProbe, Tag, TagChange, WriteReport};
 use std::collections::BTreeMap;
 use std::path::Path;
+use quick_xml::events::Event;
+use quick_xml::Reader;
 
 pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     let doc = Document::load(&probe.path).map_err(|e| AppError::Parse(e.to_string()))?;
@@ -10,25 +12,40 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
 
     if let Ok(info) = info_dict(&doc) {
         for (key, value) in info {
-            let name = pdf_key_name(&key);
-            let text = object_to_string(&value);
-            tags.push(make_tag(
-                "PDF.Info",
-                &name,
-                text,
-                is_writable_info_key(&name),
-            ));
+            let raw_name = pdf_key_name(&key);
+            let name = pdf_display_name(&raw_name);
+            let raw_text = object_to_string(&value);
+            let text = pdf_display_value(&name, &raw_text);
+            let mut tag = make_tag("PDF", &name, text, is_writable_info_key(&raw_name));
+            tag.engine_ref = format!("PDF.Info:{name}");
+            tags.push(tag);
         }
     }
 
     // Basic structural signals useful to the user.
-    tags.push(make_tag("PDF", "Version", doc.version.clone(), false));
+    tags.push(make_tag("PDF", "PDFVersion", doc.version.clone(), false));
     tags.push(make_tag(
         "PDF",
         "PageCount",
         doc.get_pages().len().to_string(),
         false,
     ));
+    let linearized = std::fs::read(&probe.path)
+        .ok()
+        .map(|data| {
+            let head = &data[..data.len().min(4096)];
+            head.windows(11).any(|w| w == b"/Linearized")
+        })
+        .unwrap_or(false);
+    tags.push(make_tag(
+        "PDF",
+        "Linearized",
+        if linearized { "Yes" } else { "No" }.to_string(),
+        false,
+    ));
+    if let Some(lang) = catalog_language(&doc) {
+        tags.push(make_tag("PDF", "Language", lang, false));
+    }
     tags.push(make_tag(
         "PDF",
         "Encrypted",
@@ -36,14 +53,198 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
         false,
     ));
 
-    // XMP metadata (if present)
+    // XMP metadata (if present): expose concrete fields dynamically instead
+    // of only the opaque packet blob.
     if let Some((xmp, truncated)) = read_xmp_metadata(&doc) {
-        let mut val = xmp;
-        if truncated { val.push_str("\n… [truncated]"); }
-        tags.push(make_tag("XMP", "Packet", val, false));
+        let mut parsed = parse_xmp_fields(&xmp);
+        if truncated {
+            parsed.push(("XMP".into(), "Packet".into(), xmp));
+        }
+        for (group, name, value) in parsed {
+            tags.push(make_tag(&group, &name, value, false));
+        }
     }
 
     Ok(tags)
+}
+
+fn pdf_display_name(raw: &str) -> String {
+    match raw {
+        "CreationDate" => "CreateDate",
+        "ModDate" => "ModifyDate",
+        "PDFVersion" => "PDFVersion",
+        other => other,
+    }
+    .to_string()
+}
+
+fn pdf_raw_key(display: &str) -> String {
+    match display {
+        "CreateDate" => "CreationDate",
+        "ModifyDate" => "ModDate",
+        other => other,
+    }
+    .to_string()
+}
+
+fn pdf_display_value(name: &str, raw: &str) -> String {
+    let t = raw.trim();
+    if matches!(name, "CreateDate" | "ModifyDate") && t.starts_with("D:") {
+        return format_pdf_date(t);
+    }
+    t.to_string()
+}
+
+fn format_pdf_date(v: &str) -> String {
+    // D:YYYYMMDDHHmmSS+HH'mm' -> YYYY:MM:DD HH:MM:SS+HH:MM
+    let s = v.trim_start_matches("D:");
+    if s.len() >= 14 && s[..14].chars().all(|c| c.is_ascii_digit()) {
+        let mut out = format!(
+            "{}:{}:{} {}:{}:{}",
+            &s[0..4], &s[4..6], &s[6..8], &s[8..10], &s[10..12], &s[12..14]
+        );
+        if s.len() > 14 {
+            let tz = &s[14..];
+            if tz.len() >= 5 && (tz.starts_with('+') || tz.starts_with('-')) {
+                let sign = &tz[0..1];
+                let hh = &tz[1..3];
+                let mm = tz.get(4..6).unwrap_or("00").trim_end_matches('\'');
+                out.push_str(sign);
+                out.push_str(hh);
+                out.push(':');
+                out.push_str(mm);
+            }
+        }
+        out
+    } else {
+        v.to_string()
+    }
+}
+
+fn catalog_language(doc: &Document) -> Option<String> {
+    let catalog_id = match doc.trailer.get(b"Root") {
+        Ok(Object::Reference(id)) => *id,
+        _ => return None,
+    };
+    let catalog = match doc.get_object(catalog_id) {
+        Ok(Object::Dictionary(d)) => d,
+        _ => return None,
+    };
+    let lang = match catalog.get(b"Lang") {
+        Ok(Object::String(bytes, _)) => decode_pdf_text(bytes),
+        Ok(Object::Reference(id)) => match doc.get_object(*id) {
+            Ok(Object::String(bytes, _)) => decode_pdf_text(bytes),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if lang.trim().is_empty() { None } else { Some(lang) }
+}
+
+fn read_xmp_attrs<F>(
+    e: &quick_xml::events::BytesStart<'_>,
+    out: &mut Vec<(String, String, String)>,
+    push_unique: &mut F,
+) where
+    F: FnMut(&mut Vec<(String, String, String)>, String, String, String),
+{
+    for a in e.attributes().flatten() {
+        let key = a.key.as_ref().to_string();
+        if key.starts_with("xmlns") || key == "rdf:about" || key == "rdf:parseType" {
+            continue;
+        }
+        if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+            let v = v.to_string();
+            if key == "x:xmptk" {
+                push_unique(out, "XMP-x".into(), "XMPToolkit".into(), v);
+            } else if let Some((prefix, local)) = key.split_once(':') {
+                if prefix != "rdf" {
+                    push_unique(out, format!("XMP-{prefix}"), local.to_string(), v);
+                }
+            }
+        }
+    }
+}
+
+fn parse_xmp_fields(xml: &str) -> Vec<(String, String, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut stack: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    let mut push_unique = |out: &mut Vec<(String, String, String)>, group: String, name: String, value: String| {
+        if name.is_empty() || value.trim().is_empty() {
+            return;
+        }
+        if !out.iter().any(|(g, n, v)| g == &group && n == &name && v == &value) {
+            out.push((group, name, value));
+        }
+    };
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qname = e.name().as_ref().to_string();
+                read_xmp_attrs(&e, &mut out, &mut push_unique);
+                if qname != "rdf:Description" && !qname.starts_with("?") {
+                    stack.push((qname, String::new()));
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                read_xmp_attrs(&e, &mut out, &mut push_unique);
+            }
+            Ok(Event::Text(e)) => {
+                if let Some((_, text)) = stack.last_mut() {
+                    text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some((qname, text)) = stack.pop() {
+                    if let Some((_, parent_text)) = stack.last_mut() {
+                        parent_text.push_str(&text);
+                    }
+                    if let Some((prefix, local)) = qname.split_once(':') {
+                        if prefix != "rdf" && prefix != "x" && !local.is_empty() {
+                            let value = if local.ends_with("Date") {
+                                xmp_date_value(text.trim())
+                            } else {
+                                text.trim().to_string()
+                            };
+                            if !value.is_empty() {
+                                let mut chars = local.chars();
+                                let display_local = match chars.next() {
+                                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                                    None => String::new(),
+                                };
+                                push_unique(
+                                    &mut out,
+                                    format!("XMP-{prefix}"),
+                                    display_local,
+                                    value,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn xmp_date_value(v: &str) -> String {
+    let t = v.trim();
+    if t.len() >= 19 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(10) == Some(&b'T') {
+        let mut out = t.to_string();
+        out.replace_range(4..5, ":");
+        out.replace_range(7..8, ":");
+        out.replace_range(10..11, " ");
+        return out;
+    }
+    t.to_string()
 }
 
 fn info_dict(doc: &Document) -> Result<BTreeMap<Vec<u8>, Object>, AppError> {
@@ -112,7 +313,20 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
         .iter()
         .any(|c| matches!(c, TagChange::DeleteAll { .. }));
     if has_delete_all {
-        remove_info_keys(&mut doc, &[])?;
+        let preserve: Vec<String> = changes
+            .iter()
+            .find_map(|c| match c {
+                TagChange::DeleteAll { scope } => Some(
+                    scope
+                        .preserve
+                        .iter()
+                        .map(|p| pdf_raw_key(p))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        remove_info_keys(&mut doc, &preserve)?;
         remove_xmp_metadata(&mut doc);
         doc.save(dest).map_err(|e| AppError::Io(e.to_string()))?;
         return Ok(WriteReport {
@@ -128,22 +342,24 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
         match change {
             TagChange::Set { engine_ref, value } => {
                 let name = engine_ref.strip_prefix("PDF.Info:").unwrap_or(engine_ref);
-                if !is_writable_info_key(name) {
+                let raw_key = pdf_key(&pdf_raw_key(name));
+                if !is_writable_info_key(&raw_key) {
                     return Err(AppError::ReadOnlyFormat);
                 }
-                set_info_key(&mut doc, name, value)?;
+                set_info_key(&mut doc, &raw_key, value)?;
                 applied += 1;
             }
             TagChange::Delete { engine_ref } => {
                 let name = engine_ref.strip_prefix("PDF.Info:").unwrap_or(engine_ref);
-                if !is_writable_info_key(name) {
+                let raw_key = pdf_key(&pdf_raw_key(name));
+                if !is_writable_info_key(&raw_key) {
                     return Err(AppError::ReadOnlyFormat);
                 }
-                delete_info_key(&mut doc, name)?;
+                delete_info_key(&mut doc, &raw_key)?;
                 applied += 1;
             }
             TagChange::SetCustom { name, value, .. } => {
-                set_info_key(&mut doc, &pdf_key(name), value)?;
+                set_info_key(&mut doc, &pdf_key(&pdf_raw_key(name)), value)?;
                 applied += 1;
             }
             TagChange::Rename {
@@ -151,11 +367,11 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 new_name,
             } => {
                 let old = engine_ref.rsplit(':').next().unwrap_or(engine_ref);
-                let old_key = pdf_key(old);
+                let old_key = pdf_key(&pdf_raw_key(old));
                 let value = source_info_value(source, &old_key)
                     .ok_or_else(|| AppError::Parse(format!("field not found: {engine_ref}")))?;
                 delete_info_key(&mut doc, &old_key)?;
-                set_info_key(&mut doc, &pdf_key(new_name), &value)?;
+                set_info_key(&mut doc, &pdf_key(&pdf_raw_key(new_name)), &value)?;
                 applied += 1;
             }
             TagChange::DeleteAll { .. } => {}

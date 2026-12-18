@@ -2038,8 +2038,6 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "little_exif"
 version = "0.6.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21eeb58b22d31be8dc5c625004fcd4b9b385cd3c05df575f523bcca382c51122"
 dependencies = [
  "brotli 8.0.4",
  "crc",
@@ -2188,12 +2186,15 @@ dependencies = [
 name = "metaguard-engines"
 version = "0.1.0"
 dependencies = [
+ "cfb",
+ "encoding_rs",
  "kamadak-exif",
  "little_exif",
  "lofty",
  "lopdf",
  "metaguard-core",
  "quick-xml 0.42.0",
+ "serde_json",
  "uuid",
  "zip",
 ]

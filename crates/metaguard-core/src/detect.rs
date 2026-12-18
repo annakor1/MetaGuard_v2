@@ -82,13 +82,36 @@ pub fn detect(path: &Path, header: &[u8]) -> Result<FileFormat, AppError> {
             &["avi"],
         )
     } else if header.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        FileFormat::new(
-            "ole",
-            FormatFamily::OleOffice,
-            "Office 97-2003",
-            "application/x-ole-storage",
-            &["doc", "xls", "ppt"],
-        )
+        match ext.as_str() {
+            "doc" => FileFormat::new(
+                "doc",
+                FormatFamily::OleOffice,
+                "DOC",
+                "application/msword",
+                &["doc"],
+            ),
+            "xls" => FileFormat::new(
+                "xls",
+                FormatFamily::OleOffice,
+                "XLS",
+                "application/vnd.ms-excel",
+                &["xls"],
+            ),
+            "ppt" => FileFormat::new(
+                "ppt",
+                FormatFamily::OleOffice,
+                "PPT",
+                "application/vnd.ms-powerpoint",
+                &["ppt"],
+            ),
+            _ => FileFormat::new(
+                "ole",
+                FormatFamily::OleOffice,
+                "Office 97-2003",
+                "application/x-ole-storage",
+                &["doc", "xls", "ppt"],
+            ),
+        }
     } else if header.starts_with(b"PK\x03\x04") {
         let (id, name, mime) = match ext.as_str() {
             "docx" | "docm" => (

@@ -59,6 +59,12 @@ impl ReadService {
         let mut tags = engine_snapshot.tags;
         // Service fields are part of the editing list too — nothing is hidden.
         let file_group = TagGroup::new("File");
+        let ext_lower = probe
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let mut service = vec![
             ("FileName".to_string(), document.display_name.clone()),
             ("FilePath".to_string(), document.path.clone()),
@@ -66,21 +72,42 @@ impl ReadService {
             ("Format".to_string(), document.format.display_name.clone()),
             ("MimeType".to_string(), document.format.mime.clone()),
             ("Engine".to_string(), engine.id().to_string()),
+            // exiftool-compatible field names
+            ("FileType".to_string(), document.format.display_name.clone()),
+            ("FileTypeExtension".to_string(), ext_lower.clone()),
+            ("MIMEType".to_string(), document.format.mime.clone()),
         ];
+        if let Some(parent) = probe.path.parent() {
+            service.push(("Directory".to_string(), parent.display().to_string()));
+        }
         if let Some(ext) = probe.path.extension().and_then(|e| e.to_str()) {
             service.push(("FileExtension".to_string(), ext.to_string()));
         }
         if let Ok(meta) = std::fs::metadata(&probe.path) {
             if let Ok(modified) = meta.modified() {
-                service.push(("Modified".to_string(), format_system_time(modified)));
+                let t = format_system_time(modified);
+                service.push(("Modified".to_string(), t.clone()));
+                service.push(("FileModifyDate".to_string(), exiftool_time(&t)));
             }
             if let Ok(created) = meta.created() {
-                service.push(("Created".to_string(), format_system_time(created)));
+                let t = format_system_time(created);
+                service.push(("Created".to_string(), t.clone()));
+                service.push(("FileCreateDate".to_string(), exiftool_time(&t)));
             }
             if let Ok(accessed) = meta.accessed() {
-                service.push(("Accessed".to_string(), format_system_time(accessed)));
+                let t = format_system_time(accessed);
+                service.push(("Accessed".to_string(), t.clone()));
+                service.push(("FileAccessDate".to_string(), exiftool_time(&t)));
             }
             service.push(("ReadOnly".to_string(), if meta.permissions().readonly() { "Yes" } else { "No" }.to_string()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                service.push((
+                    "FilePermissions".to_string(),
+                    unix_mode_string(meta.permissions().mode()),
+                ));
+            }
         }
         service.push(("ModifiedNs".to_string(), fingerprint_clone.modified_ns.to_string()));
         service.push(("QuickHash".to_string(), fingerprint_clone.quick_hash.clone()));
@@ -162,6 +189,28 @@ fn format_system_time(t: std::time::SystemTime) -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 } as i64;
     let year = y + if mo <= 2 { 1 } else { 0 };
     format!("{year:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s2:02} UTC")
+}
+
+fn exiftool_time(t: &str) -> String {
+    // Convert "YYYY-MM-DD HH:MM:SS UTC" to exiftool-like "YYYY:MM:DD HH:MM:SS".
+    let mut s = t.trim_end_matches(" UTC").to_string();
+    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        s.replace_range(4..5, ":");
+        s.replace_range(7..8, ":");
+    }
+    s
+}
+
+#[cfg(unix)]
+fn unix_mode_string(mode: u32) -> String {
+    let mut out = String::new();
+    for shift in [6u32, 3, 0] {
+        let bits = (mode >> shift) & 0o7;
+        out.push(if bits & 0b100 != 0 { 'r' } else { '-' });
+        out.push(if bits & 0b010 != 0 { 'w' } else { '-' });
+        out.push(if bits & 0b001 != 0 { 'x' } else { '-' });
+    }
+    out
 }
 
 fn service_tag(group: &TagGroup, name: &str, value: String) -> Tag {
@@ -341,7 +390,11 @@ fn verify(
                 }
             }
             TagChange::SetCustom { name, .. } => {
-                if !snap.tags.iter().any(|t| t.key.name == *name) {
+                if !snap
+                    .tags
+                    .iter()
+                    .any(|t| t.key.name.eq_ignore_ascii_case(name))
+                {
                     return Err(AppError::Parse(format!(
                         "custom field missing after write: {name}"
                     )));
@@ -358,11 +411,10 @@ fn verify(
                 }
                 let group = engine_ref.split_once(':').map(|(g, _)| g).unwrap_or("");
                 let expected = format!("{group}:{new_name}");
-                if !snap
-                    .tags
-                    .iter()
-                    .any(|t| t.engine_ref == expected || t.key.name == *new_name)
-                {
+                if !snap.tags.iter().any(|t| {
+                    t.engine_ref.eq_ignore_ascii_case(&expected)
+                        || t.key.name.eq_ignore_ascii_case(new_name)
+                }) {
                     return Err(AppError::Parse(format!(
                         "renamed field missing: {new_name}"
                     )));

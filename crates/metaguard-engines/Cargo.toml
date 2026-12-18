@@ -13,6 +13,9 @@ lofty = "0.26"
 lopdf = "0.48"
 zip = "9"
 quick-xml = "0.42"
+serde_json.workspace = true
+cfb = "0.14"
+encoding_rs = "0.8"
 
 [dev-dependencies]
 metaguard-platform = { path = "../metaguard-platform" }

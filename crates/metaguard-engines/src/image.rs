@@ -49,7 +49,8 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     let mut tags = Vec::new();
     let is_tiff = probe.header.starts_with(b"II*\0") || probe.header.starts_with(b"MM\0*");
     let writable_tag = |name: &str| {
-        writable(name) && !(is_tiff && is_tiff_structural(name))
+        let little = little_name_for(name);
+        writable(little) && !(is_tiff && is_tiff_structural(little))
     };
 
     // EXIF (JPEG/TIFF/PNG/WebP when present)
@@ -59,26 +60,40 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
         exif_read = true;
         for field in exif.fields() {
-            let name = field.tag.to_string();
-            let group = if name.starts_with("GPS") { "GPS" } else { "EXIF" };
-            let mut value = field.display_value().with_unit(&exif).to_string();
-            // kamadak-exif renders ASCII text values with surrounding quotes; strip them
-            // so the tag value matches the original string and writes round-trip.
-            if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-                value = value[1..value.len() - 1].to_string();
-            }
-            tags.push(make_tag(group, &name, value, writable_tag(&name)));
+            let raw_name = field.tag.to_string();
+            let name = exif_display_name(&raw_name);
+            let group = if field.tag.context() == exif::Context::Gps || name.starts_with("GPS") {
+                "GPS"
+            } else if field.ifd_num == exif::In::THUMBNAIL {
+                "IFD1"
+            } else {
+                "EXIF"
+            };
+            let value = exif_field_value(&name, &raw_name, field, &exif);
+            let is_writable = group != "IFD1" && writable_tag(&name) && !readonly_exif_name(&name);
+            tags.push(make_tag(group, &name, value, is_writable));
         }
     }
-    // little_exif stores PNG EXIF in a zTXt "Raw profile type exif" chunk that
+    // little_exif stores PNG EXIF in a zTXt "Raw profile text exif" chunk that
     // kamadak-exif does not parse. Fall back to little_exif so PNG metadata
     // written by our engine is visible again on reload.
     if !exif_read {
         for mut tag in read_with_little_exif(&probe.path) {
-            if !writable_tag(&tag.key.name) {
+            let display = exif_display_name(&tag.key.name);
+            tag.key.name = display.clone();
+            tag.display_name = display.clone();
+            tag.engine_ref = format!("{}:{}", tag.key.group.as_str(), display);
+            if !writable_tag(&display) || readonly_exif_name(&display) {
                 tag.writable = false;
             }
             tags.push(tag);
+        }
+    }
+
+    // JPEG container fields (JFIF, SOF, EXIF byte order, encoding).
+    if let Ok(extra) = read_jpeg_container_tags(&probe.path) {
+        for (group, name, value) in extra {
+            tags.push(make_tag(&group, &name, value, false));
         }
     }
 
@@ -86,18 +101,665 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     if let Ok(png_tags) = read_png_text_chunks(&probe.path) {
         tags.extend(png_tags);
     }
+    if let Ok(png_extra) = read_png_header_tags(&probe.path) {
+        tags.extend(png_extra);
+    }
 
     // Generic file/container markers (read-only) to surface more metadata.
     if let Ok(extra) = read_generic_image_markers(&probe.path) {
         for (group, name, value) in extra {
-            // avoid duplicates by name+value in same group
             if !tags.iter().any(|t| t.key.group.as_str() == group && t.key.name == name && t.value.display() == value) {
                 tags.push(make_tag(&group, &name, value, false));
             }
         }
     }
 
-    Ok(tags)
+    // Dynamic composites derived from the concrete fields above (same idea as exiftool).
+    let composites = build_composites(&tags);
+    for (name, value) in composites {
+        if !tags.iter().any(|t| t.key.group.as_str() == "Composite" && t.key.name == name) {
+            tags.push(make_tag("Composite", &name, value, false));
+        }
+    }
+
+    // Decode JSON maker-note payloads discovered in the file instead of
+    // hiding them behind opaque Tag(Exif, n) values.
+    let json_extra = extract_json_fields(&tags);
+    for (name, value) in json_extra {
+        if !tags.iter().any(|t| t.key.group.as_str() == "JSON" && t.key.name == name && t.value.display() == value) {
+            tags.push(make_tag("JSON", &name, value, false));
+        }
+    }
+
+    let mut deduped: Vec<Tag> = Vec::with_capacity(tags.len());
+    for tag in tags {
+        if !deduped.iter().any(|t| {
+            t.key.group == tag.key.group
+                && t.key.name == tag.key.name
+                && t.value.display() == tag.value.display()
+        }) {
+            deduped.push(tag);
+        }
+    }
+    Ok(deduped)
+}
+
+fn exif_display_name(raw: &str) -> String {
+    match raw {
+        "DateTime" => "ModifyDate",
+        "DateTimeDigitized" => "CreateDate",
+        "ImageLength" => "ImageHeight",
+        "PixelXDimension" => "ExifImageWidth",
+        "PixelYDimension" => "ExifImageHeight",
+        "FocalLengthIn35mmFilm" => "FocalLengthIn35mmFormat",
+        "PhotographicSensitivity" => "ISO",
+        "ExposureBiasValue" => "ExposureCompensation",
+        "InteroperabilityIndex" => "InteropIndex",
+        "InteroperabilityVersion" => "InteropVersion",
+        "JPEGInterchangeFormat" => "ThumbnailOffset",
+        "JPEGInterchangeFormatLength" => "ThumbnailLength",
+        "Tag(Exif, 39321)" | "Tag(Tiff, 39321)" => "XiaomiSettings",
+        "Tag(Exif, 39424)" | "Tag(Tiff, 39424)" => "XiaomiModel",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Convert the human-facing (exiftool-style) tag name back to the canonical
+/// name understood by little_exif's catalog. Unknown names are returned as-is.
+fn little_name_for(name: &str) -> &str {
+    match name {
+        "InteropIndex" => "InteroperabilityIndex",
+        "InteropVersion" => "InteroperabilityVersion",
+        other => other,
+    }
+}
+
+fn readonly_exif_name(name: &str) -> bool {
+    matches!(
+        name,
+        "ThumbnailOffset"
+            | "ThumbnailLength"
+            | "ExifOffset"
+            | "GPSInfo"
+            | "InteropOffset"
+            | "JPEGInterchangeFormat"
+            | "JPEGInterchangeFormatLength"
+    )
+}
+
+fn exif_field_value(
+    display_name: &str,
+    raw_name: &str,
+    field: &exif::Field,
+    exif: &exif::Exif,
+) -> String {
+    // Preserve full raw maker-note JSON payloads; kamadak's generic display
+    // truncates and escapes them.
+    if raw_name.starts_with("Tag(") {
+        match &field.value {
+            exif::Value::Undefined(bytes, _) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let s = String::from_utf8_lossy(&bytes[..end]).to_string();
+                return s.trim().to_string();
+            }
+            exif::Value::Ascii(parts) => {
+                return parts
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            }
+            _ => {}
+        }
+    }
+
+    if let exif::Value::Ascii(parts) = &field.value {
+        let values: Vec<String> = parts
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).trim_matches('\0').trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect();
+        return values.join(", ");
+    }
+
+    if let Some(v) = enum_value_label(display_name, field) {
+        return v;
+    }
+
+    let mut value = field.display_value().with_unit(exif).to_string();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value = value[1..value.len() - 1].to_string();
+    }
+    if matches!(
+        display_name,
+        "ModifyDate" | "CreateDate" | "DateTimeOriginal"
+    ) {
+        value = exif_date_value(&value);
+    }
+    if matches!(display_name, "GPSLatitude" | "GPSLongitude") {
+        // exiftool keeps the hemisphere in the *Ref tag, not in the coordinate.
+        for suffix in [" N", " S", " E", " W"] {
+            if let Some(stripped) = value.strip_suffix(suffix) {
+                value = stripped.to_string();
+                break;
+            }
+        }
+    }
+    value
+}
+
+fn exif_date_value(v: &str) -> String {
+    let t = v.trim();
+    if t.len() >= 19
+        && t.as_bytes().get(4) == Some(&b'-')
+        && t.as_bytes().get(7) == Some(&b'-')
+    {
+        let mut out = t.to_string();
+        out.replace_range(4..5, ":");
+        out.replace_range(7..8, ":");
+        return out;
+    }
+    t.to_string()
+}
+
+fn enum_value_label(name: &str, field: &exif::Field) -> Option<String> {
+    let raw = field.value.get_uint(0)?;
+    let label = match name {
+        "Orientation" => Some(match raw {
+            1 => "Horizontal (normal)".to_string(),
+            2 => "Mirror horizontal".to_string(),
+            3 => "Rotate 180".to_string(),
+            4 => "Mirror vertical".to_string(),
+            5 => "Mirror horizontal and rotate 270 CW".to_string(),
+            6 => "Rotate 90 CW".to_string(),
+            7 => "Mirror horizontal and rotate 90 CW".to_string(),
+            8 => "Rotate 270 CW".to_string(),
+            other => other.to_string(),
+        }),
+        "ResolutionUnit" => Some(match raw {
+            1 => "None".to_string(),
+            2 => "inches".to_string(),
+            3 => "cm".to_string(),
+            other => other.to_string(),
+        }),
+        "YCbCrPositioning" => Some(match raw {
+            1 => "Centered".to_string(),
+            2 => "Co-sited".to_string(),
+            other => other.to_string(),
+        }),
+        "LightSource" => Some(match raw {
+            0 => "Unknown".to_string(),
+            1 => "Daylight".to_string(),
+            2 => "Fluorescent".to_string(),
+            3 => "Tungsten (Incandescent)".to_string(),
+            4 => "Flash".to_string(),
+            9 => "Fine Weather".to_string(),
+            10 => "Cloudy".to_string(),
+            11 => "Shade".to_string(),
+            12 => "Daylight Fluorescent".to_string(),
+            13 => "Day White Fluorescent".to_string(),
+            14 => "Cool White Fluorescent".to_string(),
+            15 => "White Fluorescent".to_string(),
+            17 => "Standard Light A".to_string(),
+            18 => "Standard Light B".to_string(),
+            19 => "Standard Light C".to_string(),
+            20 => "D55".to_string(),
+            21 => "D65".to_string(),
+            22 => "D75".to_string(),
+            23 => "D50".to_string(),
+            24 => "ISO Studio Tungsten".to_string(),
+            255 => "Other".to_string(),
+            other => other.to_string(),
+        }),
+        "ExposureProgram" => Some(match raw {
+            0 => "Not Defined".to_string(),
+            1 => "Manual".to_string(),
+            2 => "Program AE".to_string(),
+            3 => "Aperture-priority AE".to_string(),
+            4 => "Shutter speed priority AE".to_string(),
+            5 => "Creative (Slow speed)".to_string(),
+            6 => "Action".to_string(),
+            7 => "Portrait".to_string(),
+            8 => "Landscape".to_string(),
+            other => other.to_string(),
+        }),
+        "ExposureMode" => Some(match raw {
+            0 => "Auto".to_string(),
+            1 => "Manual".to_string(),
+            2 => "Auto bracket".to_string(),
+            other => other.to_string(),
+        }),
+        "WhiteBalance" => Some(match raw {
+            0 => "Auto".to_string(),
+            1 => "Manual".to_string(),
+            other => other.to_string(),
+        }),
+        "MeteringMode" => Some(match raw {
+            0 => "Unknown".to_string(),
+            1 => "Average".to_string(),
+            2 => "Center-weighted average".to_string(),
+            3 => "Spot".to_string(),
+            4 => "Multi-spot".to_string(),
+            5 => "Multi-segment".to_string(),
+            6 => "Partial".to_string(),
+            255 => "Other".to_string(),
+            other => other.to_string(),
+        }),
+        "SceneCaptureType" => Some(match raw {
+            0 => "Standard".to_string(),
+            1 => "Landscape".to_string(),
+            2 => "Portrait".to_string(),
+            3 => "Night".to_string(),
+            other => other.to_string(),
+        }),
+        "SensitivityType" => Some(match raw {
+            0 => "Unknown".to_string(),
+            1 => "Standard Output Sensitivity".to_string(),
+            2 => "Recommended Exposure Index".to_string(),
+            3 => "ISO Speed".to_string(),
+            4 => "Standard Output Sensitivity and Recommended Exposure Index".to_string(),
+            5 => "Standard Output Sensitivity and ISO Speed".to_string(),
+            6 => "Recommended Exposure Index and ISO Speed".to_string(),
+            7 => "Standard Output Sensitivity, Recommended Exposure Index and ISO Speed".to_string(),
+            other => other.to_string(),
+        }),
+        "Flash" => Some(flash_label(raw)),
+        "ColorSpace" => Some(match raw {
+            1 => "sRGB".to_string(),
+            2 => "Adobe RGB".to_string(),
+            0xffff => "Uncalibrated".to_string(),
+            other => other.to_string(),
+        }),
+        "Compression" => Some(match raw {
+            1 => "Uncompressed".to_string(),
+            6 => "JPEG (old-style)".to_string(),
+            7 => "JPEG".to_string(),
+            other => other.to_string(),
+        }),
+        _ => None,
+    };
+    label
+}
+
+fn flash_label(raw: u32) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    match (raw >> 3) & 3 {
+        1 => parts.push("On"),
+        2 => parts.push("Off"),
+        3 => parts.push("Auto"),
+        _ => {}
+    }
+    parts.push(if raw & 1 == 1 { "Fired" } else { "Not fired" });
+    match (raw >> 1) & 3 {
+        2 => parts.push("Return not detected"),
+        3 => parts.push("Return detected"),
+        _ => {}
+    }
+    if raw & 0x20 != 0 {
+        parts.push("No flash function");
+    }
+    if raw & 0x40 != 0 {
+        parts.push("Red-eye reduction");
+    }
+    parts.join(", ")
+}
+
+fn read_jpeg_container_tags(path: &Path) -> Result<Vec<(String, String, String)>, AppError> {
+    let data = std::fs::read(path).map_err(|e| AppError::Io(e.to_string()))?;
+    let mut out = Vec::new();
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return Ok(out);
+    }
+    let mut i = 2usize;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        let payload = &data[i + 2..i + seg_len];
+        match marker {
+            0xE0 if payload.starts_with(b"JFIF\0") && payload.len() >= 14 => {
+                let major = payload[5];
+                let minor = payload[6];
+                let units = payload[7];
+                let xd = u16::from_be_bytes([payload[8], payload[9]]);
+                let yd = u16::from_be_bytes([payload[10], payload[11]]);
+                out.push((
+                    "JFIF".into(),
+                    "JFIFVersion".into(),
+                    format!("{major}.{minor:02}"),
+                ));
+                out.push((
+                    "JFIF".into(),
+                    "ResolutionUnit".into(),
+                    match units {
+                        1 => "inches".into(),
+                        2 => "cm".into(),
+                        _ => "None".into(),
+                    },
+                ));
+                out.push(("JFIF".into(), "XResolution".into(), xd.to_string()));
+                out.push(("JFIF".into(), "YResolution".into(), yd.to_string()));
+            }
+            0xE1 if payload.starts_with(b"Exif\0\0") && payload.len() >= 8 => {
+                let order = match &payload[6..8] {
+                    b"II" => "Little-endian (Intel, II)",
+                    b"MM" => "Big-endian (Motorola, MM)",
+                    _ => "Unknown",
+                };
+                out.push(("File".into(), "ExifByteOrder".into(), order.into()));
+            }
+            0xFE => {
+                let text = String::from_utf8_lossy(payload).trim().to_string();
+                if !text.is_empty() {
+                    out.push(("JPEG".into(), "Comment".into(), text));
+                }
+            }
+            m if is_sof_marker(m) && payload.len() >= 6 => {
+                let precision = payload[0];
+                let height = u16::from_be_bytes([payload[1], payload[2]]);
+                let width = u16::from_be_bytes([payload[3], payload[4]]);
+                let comps = payload[5];
+                out.push(("File".into(), "ImageWidth".into(), width.to_string()));
+                out.push(("File".into(), "ImageHeight".into(), height.to_string()));
+                out.push(("File".into(), "BitsPerSample".into(), precision.to_string()));
+                out.push(("File".into(), "ColorComponents".into(), comps.to_string()));
+                let encoding = match m {
+                    0xC0 | 0xC1 => "Baseline DCT, Huffman coding",
+                    0xC2 => "Progressive DCT, Huffman coding",
+                    0xC3 => "Lossless, Huffman coding",
+                    0xC5 | 0xC6 => "Differential sequential DCT, Huffman coding",
+                    0xC7 => "Differential lossless, Huffman coding",
+                    0xC9 | 0xCA => "Extended sequential DCT, Arithmetic coding",
+                    0xCB => "Lossless, Arithmetic coding",
+                    _ => "Unknown",
+                };
+                out.push(("File".into(), "EncodingProcess".into(), encoding.into()));
+                if comps >= 3 && payload.len() >= 6 + comps as usize * 3 {
+                    let hv = |idx: usize| -> (u8, u8) {
+                        let b = payload[6 + idx * 3 + 1];
+                        ((b >> 4) & 0xF, b & 0xF)
+                    };
+                    let (h0, v0) = hv(0);
+                    let (h1, v1) = hv(1);
+                    let (h2, v2) = hv(2);
+                    if h0 == v0 && h0 == 1 && h1 == 1 && h2 == 1 {
+                        out.push(("File".into(), "YCbCrSubSampling".into(), "YCbCr4:4:4 (1 1)".into()));
+                    } else if h0 == 2 && v0 == 1 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 {
+                        out.push(("File".into(), "YCbCrSubSampling".into(), "YCbCr4:2:2 (2 1)".into()));
+                    } else if h0 == 2 && v0 == 2 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 {
+                        out.push(("File".into(), "YCbCrSubSampling".into(), "YCbCr4:2:0 (2 2)".into()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += seg_len;
+    }
+    Ok(out)
+}
+
+fn is_sof_marker(m: u8) -> bool {
+    matches!(
+        m,
+        0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+    )
+}
+
+fn read_png_header_tags(path: &Path) -> Result<Vec<Tag>, AppError> {
+    let data = std::fs::read(path).map_err(|e| AppError::Io(e.to_string()))?;
+    let mut out = Vec::new();
+    if data.len() >= 33 && &data[..8] == b"\x89PNG\r\n\x1a\n" && &data[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        let depth = data[24];
+        let color = data[25];
+        out.push(make_tag("File", "ImageWidth", w.to_string(), false));
+        out.push(make_tag("File", "ImageHeight", h.to_string(), false));
+        out.push(make_tag("File", "BitDepth", depth.to_string(), false));
+        out.push(make_tag("File", "ColorType", png_color_type(color), false));
+    }
+    Ok(out)
+}
+
+fn png_color_type(c: u8) -> &'static str {
+    match c {
+        0 => "Grayscale",
+        2 => "RGB",
+        3 => "Palette",
+        4 => "Grayscale with Alpha",
+        6 => "RGB with Alpha",
+        _ => "Unknown",
+    }
+}
+
+fn tag_value<'a>(tags: &'a [Tag], group: &str, name: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|t| t.key.group.as_str() == group && t.key.name == name)
+        .and_then(|t| t.raw_value.as_deref())
+}
+
+fn build_composites(tags: &[Tag]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let width = tag_value(tags, "File", "ImageWidth")
+        .or_else(|| tag_value(tags, "EXIF", "ImageWidth"));
+    let height = tag_value(tags, "File", "ImageHeight")
+        .or_else(|| tag_value(tags, "EXIF", "ImageHeight"));
+    if let (Some(w), Some(h)) = (width, height) {
+        if let (Ok(wi), Ok(hi)) = (w.parse::<u64>(), h.parse::<u64>()) {
+            out.push(("ImageSize".into(), format!("{wi}x{hi}")));
+            out.push((
+                "Megapixels".into(),
+                format!("{:.1}", (wi as f64 * hi as f64) / 1_000_000.0),
+            ));
+        }
+    }
+    if let Some(subsec) = tag_value(tags, "EXIF", "SubSecTimeOriginal") {
+        if let Some(dt) = tag_value(tags, "EXIF", "DateTimeOriginal") {
+            let mut v = format!("{dt}.{subsec}");
+            if let Some(off) = tag_value(tags, "EXIF", "OffsetTimeOriginal") {
+                v.push_str(off);
+            }
+            out.push(("SubSecDateTimeOriginal".into(), v));
+        }
+    }
+    if let Some(subsec) = tag_value(tags, "EXIF", "SubSecTimeDigitized") {
+        if let Some(dt) = tag_value(tags, "EXIF", "CreateDate") {
+            let mut v = format!("{dt}.{subsec}");
+            if let Some(off) = tag_value(tags, "EXIF", "OffsetTimeDigitized") {
+                v.push_str(off);
+            }
+            out.push(("SubSecCreateDate".into(), v));
+        }
+    }
+    if let Some(subsec) = tag_value(tags, "EXIF", "SubSecTime") {
+        if let Some(dt) = tag_value(tags, "EXIF", "ModifyDate") {
+            let mut v = format!("{dt}.{subsec}");
+            if let Some(off) = tag_value(tags, "EXIF", "OffsetTime") {
+                v.push_str(off);
+            }
+            out.push(("SubSecModifyDate".into(), v));
+        }
+    }
+    if let (Some(lat), Some(lat_ref)) = (
+        tag_value(tags, "GPS", "GPSLatitude"),
+        tag_value(tags, "GPS", "GPSLatitudeRef"),
+    ) {
+        out.push(("GPSLatitude".into(), format!("{lat} {lat_ref}")));
+    }
+    if let (Some(lon), Some(lon_ref)) = (
+        tag_value(tags, "GPS", "GPSLongitude"),
+        tag_value(tags, "GPS", "GPSLongitudeRef"),
+    ) {
+        out.push(("GPSLongitude".into(), format!("{lon} {lon_ref}")));
+    }
+    let gps_lat = tag_value(tags, "GPS", "GPSLatitude").map(|lat| {
+        let r = tag_value(tags, "GPS", "GPSLatitudeRef").unwrap_or("");
+        if r.is_empty() { lat.to_string() } else { format!("{lat} {r}") }
+    });
+    let gps_lon = tag_value(tags, "GPS", "GPSLongitude").map(|lon| {
+        let r = tag_value(tags, "GPS", "GPSLongitudeRef").unwrap_or("");
+        if r.is_empty() { lon.to_string() } else { format!("{lon} {r}") }
+    });
+    if let (Some(lat), Some(lon)) = (gps_lat.as_ref(), gps_lon.as_ref()) {
+        out.push(("GPSPosition".into(), format!("{lat}, {lon}")));
+    }
+    if let Some(alt) = tag_value(tags, "GPS", "GPSAltitude") {
+        let mut value = alt.to_string();
+        if let Some(r) = tag_value(tags, "GPS", "GPSAltitudeRef") {
+            if !value.to_ascii_lowercase().contains(r) {
+                value = format!("{value} {r}");
+            }
+        }
+        out.push(("GPSAltitude".into(), value));
+    }
+    if let (Some(date), Some(time)) = (
+        tag_value(tags, "GPS", "GPSDateStamp"),
+        tag_value(tags, "GPS", "GPSTimeStamp"),
+    ) {
+        out.push((
+            "GPSDateTime".into(),
+            format!("{} {time}Z", date.replace('-', ":")),
+        ));
+    }
+    if let Some(fnum) = tag_value(tags, "EXIF", "FNumber") {
+        let val = fnum.trim_start_matches("f/").trim_end_matches(" EV");
+        out.push(("Aperture".into(), val.to_string()));
+    }
+    if let Some(exp) = tag_value(tags, "EXIF", "ExposureTime") {
+        out.push(("ShutterSpeed".into(), exp.to_string()));
+    }
+    let focal_mm = tag_value(tags, "EXIF", "FocalLength").and_then(parse_first_number);
+    let focal35_mm = tag_value(tags, "EXIF", "FocalLengthIn35mmFormat")
+        .and_then(parse_first_number);
+    if let (Some(focal), Some(f35)) = (
+        tag_value(tags, "EXIF", "FocalLength"),
+        tag_value(tags, "EXIF", "FocalLengthIn35mmFormat"),
+    ) {
+        out.push((
+            "FocalLength35efl".into(),
+            format!("{focal} (35 mm equivalent: {f35})"),
+        ));
+    }
+    if let (Some(focal), Some(f35)) = (focal_mm, focal35_mm) {
+        if focal > 0.0 && f35 > 0.0 {
+            let scale = f35 / focal;
+            let coc = 0.030 / scale;
+            out.push(("ScaleFactor35efl".into(), format!("{scale:.1}")));
+            out.push(("CircleOfConfusion".into(), format!("{coc:.3} mm")));
+            let fov = 2.0 * (36.0_f64 / (2.0 * f35)).atan().to_degrees();
+            out.push(("FOV".into(), format!("{fov:.1} deg")));
+            let fnum = tag_value(tags, "EXIF", "FNumber").and_then(parse_first_number);
+            if let Some(n) = fnum {
+                if n > 0.0 && coc > 0.0 {
+                    let hyper = (focal * focal) / (n * coc) + focal;
+                    let meters = hyper / 1000.0;
+                    if meters >= 1.0 {
+                        out.push(("HyperfocalDistance".into(), format!("{meters:.2} m")));
+                    } else {
+                        out.push((
+                            "HyperfocalDistance".into(),
+                            format!("{:.0} cm", meters * 100.0),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let fnum = tag_value(tags, "EXIF", "FNumber").and_then(parse_first_number);
+    let exposure = tag_value(tags, "EXIF", "ExposureTime").and_then(parse_time_value);
+    let iso = tag_value(tags, "EXIF", "ISO").and_then(parse_first_number);
+    if let (Some(n), Some(t), Some(iso)) = (fnum, exposure, iso) {
+        if n > 0.0 && t > 0.0 && iso > 0.0 {
+            let lv = (n * n / (t * (iso / 100.0))).log2();
+            out.push(("LightValue".into(), format!("{lv:.1}")));
+        }
+    }
+    out
+}
+
+fn parse_first_number(v: &str) -> Option<f64> {
+    extract_numbers(v).first().copied()
+}
+
+fn parse_time_value(v: &str) -> Option<f64> {
+    let nums = extract_numbers(v);
+    if nums.len() >= 2 && v.contains('/') {
+        if nums[1] != 0.0 {
+            return Some(nums[0] / nums[1]);
+        }
+    }
+    nums.first().copied()
+}
+
+fn extract_json_fields(tags: &[Tag]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for tag in tags {
+        let mut value = tag.value.display();
+        if let Some(marker) = value.find('{') {
+            value = value[marker..].to_string();
+        }
+        let unescaped = value.replace("\\\"", "\"");
+        if !unescaped.starts_with('{') {
+            continue;
+        }
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&unescaped) else {
+            continue;
+        };
+        for (k, v) in map {
+            let name = json_field_name(&k);
+            let val = match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            if !out.iter().any(|(n, x): &(String, String)| n == &name && x == &val) {
+                out.push((name, val));
+            }
+        }
+    }
+    out
+}
+
+fn json_field_name(key: &str) -> String {
+    match key {
+        "mirror" => "Mirror".into(),
+        "sensorType" => "SensorType".into(),
+        "Hdr" => "Hdr".into(),
+        "OpMode" => "OpMode".into(),
+        "smallPicture" => "SmallPicture".into(),
+        "AIScene" => "AIScene".into(),
+        "filterId" => "FilterId".into(),
+        "zoomMultiple" => "ZoomMultiple".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 fn writable(name: &str) -> bool {
@@ -142,7 +804,8 @@ fn is_tiff_structural(name: &str) -> bool {
 }
 
 fn tag_from_name(name: &str, value: &str) -> Option<ExifTag> {
-    let (hex, group) = *catalog().get(name)?;
+    let canonical = little_name_for(name);
+    let (hex, group) = *catalog().get(canonical)?;
     let template = ExifTag::from_u16(hex, &group).ok()?;
     let format = template.format();
     let normalized = normalize_value(name, format, value);
@@ -309,7 +972,7 @@ fn format_little_value(format: ExifTagFormat, bytes: &[u8], endian: &Endian) -> 
     }
 }
 
-/// Normalize human-readable EXIF values (as shown by kamadak-exif) into the
+/// Normalize human-readable EXIF values (exiftool/kamadak style) into the
 /// raw representation expected by `encode_value`.
 fn normalize_value(name: &str, format: ExifTagFormat, value: &str) -> String {
     let trimmed = value.trim();
@@ -317,82 +980,122 @@ fn normalize_value(name: &str, format: ExifTagFormat, value: &str) -> String {
         return String::new();
     }
     let lower = trimmed.to_ascii_lowercase();
-    let enum_value = match name {
-        "ResolutionUnit" => match lower.as_str() {
-            s if s.contains("no absolute") || s.contains("none") || s == "1" => Some("1"),
-            s if s.contains("inch") => Some("2"),
-            s if s.contains("centimeter") || s.contains("cm") => Some("3"),
-            _ => None,
-        },
-        "YCbCrPositioning" => {
-            if lower.contains("center") {
+
+    if name == "Flash" {
+        if let Ok(n) = lower.trim().parse::<u32>() {
+            return n.to_string();
+        }
+        if lower.contains("not fired") || lower.contains("did not fire") || lower.starts_with("off") {
+            return "0".to_string();
+        }
+        if lower.contains("fired") {
+            return "1".to_string();
+        }
+    }
+
+    // Date/time fields use ':' separators in EXIF.
+    if matches!(name, "ModifyDate" | "CreateDate" | "DateTimeOriginal") {
+        return exif_date_value(trimmed).replace('-', ":");
+    }
+
+    // GPS coordinate/time values have compound representations.
+    if matches!(name, "GPSLatitude" | "GPSLongitude") {
+        return normalize_gps_coordinate(name, trimmed);
+    }
+    if name == "GPSTimeStamp" {
+        return normalize_gps_time(trimmed);
+    }
+
+    let enum_value: Option<&str> = match name {
+        "GPSAltitudeRef" => {
+            if lower.contains("below") || lower == "1" {
                 Some("1")
-            } else if lower.contains("co-sited") || lower.contains("cosited") {
-                Some("2")
+            } else if lower.contains("above") || lower == "0" {
+                Some("0")
             } else {
                 None
             }
         }
-        "Orientation" => {
-            if lower.contains("left") && lower.contains("top") {
-                Some("1")
-            } else if lower.contains("right") && lower.contains("top") {
+        "ResolutionUnit" => {
+            if lower.contains("inch") {
                 Some("2")
-            } else if lower.contains("right") && lower.contains("bottom") {
+            } else if lower.contains("cm") || lower.contains("centimeter") {
                 Some("3")
-            } else if lower.contains("left") && lower.contains("bottom") {
-                Some("4")
-            } else if lower.contains("left") && lower.contains("top-mirrored") {
-                Some("5")
-            } else if lower.contains("normal") || lower.contains("horizontal") {
+            } else if lower == "none" || lower == "1" || lower.contains("no absolute") {
                 Some("1")
             } else {
                 None
             }
         }
-        "Compression" => {
-            if lower.contains("uncompressed") || lower.contains("none") {
+        "YCbCrPositioning" => {
+            if lower.contains("cosited") || lower.contains("co-sited") {
+                Some("2")
+            } else if lower.contains("centered") || lower.contains("center") {
                 Some("1")
-            } else if lower.contains("jpeg") {
-                Some("6")
-            } else if lower.contains("deflate") {
-                Some("8")
-            } else if lower.contains("packbits") {
-                Some("32773")
             } else {
                 None
             }
         }
-        "PhotometricInterpretation" => match lower.as_str() {
-            "white is zero" => Some("0"),
-            "black is zero" => Some("1"),
-            "rgb" => Some("2"),
-            "palette" | "palette color" => Some("3"),
-            "transparency mask" => Some("4"),
-            "cmyk" => Some("5"),
-            "ycbcr" => Some("6"),
+        "Orientation" => match lower.as_str() {
+            "horizontal (normal)" | "row 0 at top and column 0 at left" | "normal" => Some("1"),
+            "mirror horizontal" | "mirror horizontal and rotate 180" => Some("2"),
+            "rotate 180" | "row 1 at bottom and column 1 at right" => Some("3"),
+            "mirror vertical" | "row 1 at bottom and column 0 at left" => Some("4"),
+            "mirror horizontal and rotate 270 cw" | "row 0 at left and column 1 at bottom" => Some("5"),
+            "rotate 90 cw" | "row 0 at right and column 0 at top" => Some("6"),
+            "mirror horizontal and rotate 90 cw" | "row 1 at right and column 1 at top" => Some("7"),
+            "rotate 270 cw" | "row 0 at left and column 1 at top" => Some("8"),
             _ => None,
         },
-        "PlanarConfiguration" => {
-            if lower.contains("chunky") {
-                Some("1")
-            } else if lower.contains("planar") {
-                Some("2")
-            } else {
-                None
-            }
-        }
-        "ColorSpace" => {
-            if lower.contains("srgb") {
-                Some("1")
-            } else if lower.contains("adobe") {
-                Some("2")
-            } else if lower.contains("uncalibrated") {
-                Some("65535")
-            } else {
-                None
-            }
-        }
+        "LightSource" => enum_number(&lower, &[
+            ("unknown", "0"), ("daylight", "1"), ("fluorescent", "2"),
+            ("tungsten", "3"), ("flash", "4"), ("fine weather", "9"),
+            ("cloudy", "10"), ("shade", "11"), ("daylight fluorescent", "12"),
+            ("day white fluorescent", "13"), ("cool white fluorescent", "14"),
+            ("white fluorescent", "15"), ("standard light a", "17"),
+            ("standard light b", "18"), ("standard light c", "19"),
+            ("d55", "20"), ("d65", "21"), ("d75", "22"), ("d50", "23"),
+            ("iso studio tungsten", "24"), ("other", "255"),
+        ]),
+        "ExposureProgram" => enum_number(&lower, &[
+            ("not defined", "0"), ("manual", "1"), ("program ae", "2"),
+            ("aperture-priority", "3"), ("shutter speed priority", "4"),
+            ("creative", "5"), ("action", "6"), ("portrait", "7"),
+            ("landscape", "8"), ("normal program", "2"),
+        ]),
+        "ExposureMode" => enum_number(&lower, &[
+            ("auto exposure", "0"), ("manual exposure", "1"), ("auto bracket", "2"),
+            ("auto", "0"), ("manual", "1"),
+        ]),
+        "WhiteBalance" => enum_number(&lower, &[
+            ("auto white balance", "0"), ("manual white balance", "1"),
+            ("auto", "0"), ("manual", "1"),
+        ]),
+        "MeteringMode" => enum_number(&lower, &[
+            ("unknown", "0"), ("average", "1"), ("center-weighted", "2"),
+            ("spot", "3"), ("multi-spot", "4"), ("multi-segment", "5"),
+            ("partial", "6"), ("other", "255"),
+        ]),
+        "SceneCaptureType" => enum_number(&lower, &[
+            ("standard", "0"), ("landscape", "1"), ("portrait", "2"), ("night", "3"),
+        ]),
+        "SensitivityType" => enum_number(&lower, &[
+            ("unknown", "0"), ("standard output", "1"), ("recommended exposure", "2"),
+            ("iso speed", "3"), ("and recommended", "4"), ("and iso speed", "5"),
+            ("recommended exposure index and iso speed", "6"), ("standard output sensitivity, recommended exposure index and iso speed", "7"),
+        ]),
+        "ColorSpace" => enum_number(&lower, &[
+            ("srgb", "1"), ("adobe", "2"), ("uncalibrated", "65535"),
+        ]),
+        "Compression" => enum_number(&lower, &[
+            ("uncompressed", "1"), ("none", "1"), ("jpeg (old-style)", "6"),
+            ("jpeg", "7"), ("jpeg", "6"), ("deflate", "8"), ("packbits", "32773"),
+        ]),
+        "PlanarConfiguration" => enum_number(&lower, &[("chunky", "1"), ("planar", "2")]),
+        "PhotometricInterpretation" => enum_number(&lower, &[
+            ("white is zero", "0"), ("black is zero", "1"), ("rgb", "2"),
+            ("palette", "3"), ("transparency mask", "4"), ("cmyk", "5"), ("ycbcr", "6"),
+        ]),
         _ => None,
     };
     if let Some(v) = enum_value {
@@ -404,7 +1107,7 @@ fn normalize_value(name: &str, format: ExifTagFormat, value: &str) -> String {
     // Multi-component formats may be edited as comma-separated values.
     let parts: Vec<String> = trimmed
         .split(',')
-        .map(|part| first_number_token(part.trim()))
+        .map(|part| extract_numeric_token(part.trim()))
         .filter(|s| !s.is_empty())
         .collect();
     if !parts.is_empty() {
@@ -413,26 +1116,138 @@ fn normalize_value(name: &str, format: ExifTagFormat, value: &str) -> String {
     trimmed.to_string()
 }
 
-fn first_number_token(input: &str) -> String {
+fn enum_number(lower: &str, table: &[(&str, &str)]) -> Option<&'static str> {
+    // Prefer the longest matching needle so specific labels win.
+    let mut best: Option<(&str, &str)> = None;
+    for (needle, value) in table.iter().copied() {
+        if (lower == needle || lower.contains(needle))
+            && best.map(|(n, _)| needle.len() > n.len()).unwrap_or(true)
+        {
+            best = Some((needle, value));
+        }
+    }
+    best.map(|(_, v)| static_str(v))
+}
+
+fn static_str(s: &str) -> &'static str {
+    match s {
+        "0" => "0", "1" => "1", "2" => "2", "3" => "3", "4" => "4", "5" => "5",
+        "6" => "6", "7" => "7", "8" => "8", "9" => "9", "10" => "10",
+        "11" => "11", "12" => "12", "13" => "13", "14" => "14", "15" => "15",
+        "17" => "17", "18" => "18", "19" => "19", "20" => "20", "21" => "21",
+        "22" => "22", "23" => "23", "24" => "24", "254" => "254", "255" => "255",
+        "32773" => "32773", "65535" => "65535",
+        _ => "0",
+    }
+}
+
+fn extract_numbers(input: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit() || (c == '-' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_digit()) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_digit() || ch == '.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(n) = input[start..i].parse::<f64>() {
+                out.push(n);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn normalize_gps_coordinate(_name: &str, value: &str) -> String {
+    let nums = extract_numbers(value);
+    let (d, m, s) = if value.to_ascii_lowercase().contains("deg") || nums.len() >= 3 {
+        (
+            nums.first().copied().unwrap_or(0.0),
+            nums.get(1).copied().unwrap_or(0.0),
+            nums.get(2).copied().unwrap_or(0.0),
+        )
+    } else if nums.len() == 1 {
+        let v = nums[0].abs();
+        let d = v.floor();
+        let mf = (v - d) * 60.0;
+        let m = mf.floor();
+        let s = (mf - m) * 60.0;
+        (d, m, s)
+    } else if nums.len() == 2 {
+        (nums[0], nums[1], 0.0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    format!(
+        "{}/1, {}/1, {:.6}/1",
+        d.round() as i64,
+        m.round() as i64,
+        s
+    )
+}
+
+fn normalize_gps_time(value: &str) -> String {
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.len() >= 2 {
+        let mut out = Vec::new();
+        for p in parts.iter().take(3) {
+            let n = extract_numbers(p).first().copied().unwrap_or(0.0);
+            out.push(format!("{}/1", n.round() as i64));
+        }
+        while out.len() < 3 {
+            out.push("0/1".to_string());
+        }
+        return out.join(", ");
+    }
+    normalize_gps_coordinate("", value)
+}
+
+fn extract_numeric_token(input: &str) -> String {
     let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    let mut start = None;
+    for i in 0..bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit()
+            || ((c == '+' || c == '-')
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] as char).is_ascii_digit())
+        {
+            start = Some(i);
+            break;
+        }
+    }
+    let Some(start) = start else {
+        return trimmed.to_string();
+    };
     let mut out = String::new();
-    let mut seen_digit = false;
-    for ch in trimmed.chars() {
-        if ch.is_ascii_digit() {
-            seen_digit = true;
+    let mut prev = ' ';
+    for ch in trimmed[start..].chars() {
+        if ch.is_ascii_digit() || ch == '.' || ch == '/' {
             out.push(ch);
-        } else if (ch == '+' || ch == '-') && out.is_empty() {
+        } else if (ch == 'e' || ch == 'E') && prev.is_ascii_digit() {
             out.push(ch);
-        } else if ch == '.' || ch == '/' || ch == 'e' || ch == 'E' {
+        } else if (ch == '+' || ch == '-') && (prev == 'e' || prev == 'E') {
             out.push(ch);
         } else {
             break;
         }
+        prev = ch;
     }
-    if seen_digit {
-        out
-    } else {
+    if out.is_empty() {
         trimmed.to_string()
+    } else {
+        out
     }
 }
 
@@ -447,7 +1262,8 @@ fn dummy_value_for_format(format: ExifTagFormat) -> &'static str {
 }
 
 fn tag_for_delete(name: &str) -> Option<ExifTag> {
-    let (hex, group) = *catalog().get(name)?;
+    let canonical = little_name_for(name);
+    let (hex, group) = *catalog().get(canonical)?;
     let template = ExifTag::from_u16(hex, &group).ok()?;
     let format = template.format();
     let raw = encode_value(format, dummy_value_for_format(format))?;
@@ -786,7 +1602,7 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
             TagChange::Set { engine_ref, value } => {
                 let name = tag_name(engine_ref);
                 let tag = tag_from_name(name, value).ok_or_else(|| {
-                    if catalog().contains_key(name) {
+                    if catalog().contains_key(little_name_for(name)) {
                         AppError::Parse(format!("invalid EXIF value for {name}: {value}"))
                     } else {
                         AppError::ReadOnlyFormat
