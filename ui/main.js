@@ -55,6 +55,17 @@ const GROUP_LABELS = {
   "Office.Custom": "Пользовательские",
   "PDF.Info": "PDF Info",
   PDF: "PDF",
+  IFD1: "IFD1 (превью)",
+  JFIF: "JFIF",
+  JSON: "JSON / MakerNote",
+  "PNG.Text": "PNG Text",
+  FlashPix: "FlashPix / OLE",
+  "XMP-dc": "XMP Dublin Core",
+  "XMP-pdf": "XMP PDF",
+  "XMP-x": "XMP Basic",
+  "XMP-xmp": "XMP",
+  "XMP-xmpMM": "XMP Media Management",
+  "XMP-dcterms": "XMP Date Terms",
 };
 
 const state = {

@@ -70,7 +70,11 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
                 "EXIF"
             };
             let value = exif_field_value(&name, &raw_name, field, &exif);
-            let is_writable = group != "IFD1" && writable_tag(&name) && !readonly_exif_name(&name);
+            let is_writable = if raw_name.starts_with("Tag(") {
+                group != "IFD1" && !raw_tag_is_structural(&raw_name)
+            } else {
+                group != "IFD1" && writable_tag(&name) && !readonly_exif_name(&name)
+            };
             tags.push(make_tag(group, &name, value, is_writable));
         }
     }
@@ -105,9 +109,21 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
         tags.extend(png_extra);
     }
 
-    // Generic file/container markers (read-only) to surface more metadata.
+    // Generic file/container markers (read-only) and dynamic XMP fields.
     if let Ok(extra) = read_generic_image_markers(&probe.path) {
         for (group, name, value) in extra {
+            if group == "XMP" && name == "Packet" {
+                for (xgroup, xname, xvalue) in crate::pdf::parse_xmp_fields(&value) {
+                    if !tags.iter().any(|t| {
+                        t.key.group.as_str() == xgroup
+                            && t.key.name == xname
+                            && t.value.display() == xvalue
+                    }) {
+                        tags.push(make_tag(&xgroup, &xname, xvalue, true));
+                    }
+                }
+                continue;
+            }
             if !tags.iter().any(|t| t.key.group.as_str() == group && t.key.name == name && t.value.display() == value) {
                 tags.push(make_tag(&group, &name, value, false));
             }
@@ -801,6 +817,77 @@ fn is_tiff_structural(name: &str) -> bool {
             | "ThumbnailOffset"
             | "ThumbnailLength"
     )
+}
+
+fn raw_tag_is_structural(name: &str) -> bool {
+    matches!(
+        parse_raw_tag_name(name).map(|(hex, _)| hex),
+        Some(0x8769 | 0x8825 | 0xA005 | 0x0201 | 0x0202 | 0x0111 | 0x0117)
+    )
+}
+
+fn parse_raw_tag_name(name: &str) -> Option<(u16, ExifTagGroup)> {
+    if let Some(inner) = name.strip_prefix("Tag(").and_then(|s| s.strip_suffix(')')) {
+        let (ctx, num) = inner.split_once(',')?;
+        let hex = num.trim().parse::<u16>().ok()?;
+        let group = match ctx.trim() {
+            "Tiff" => ExifTagGroup::GENERIC,
+            "Exif" => ExifTagGroup::EXIF,
+            "Gps" => ExifTagGroup::GPS,
+            "Interop" => ExifTagGroup::INTEROP,
+            _ => ExifTagGroup::GENERIC,
+        };
+        return Some((hex, group));
+    }
+    if let Some(hex) = name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
+        if let Ok(v) = u16::from_str_radix(hex, 16) {
+            return Some((v, ExifTagGroup::GENERIC));
+        }
+    }
+    None
+}
+
+fn find_raw_tag(
+    metadata: &little_exif::metadata::Metadata,
+    name: &str,
+) -> Option<ExifTag> {
+    let (hex, group) = parse_raw_tag_name(name)?;
+    let mut fallback = None;
+    for ifd in metadata.get_ifds() {
+        for tag in ifd.get_tags() {
+            if tag.as_u16() == hex {
+                if tag.get_group() == group {
+                    return Some(tag.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(tag.clone());
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn raw_tag_from_metadata(
+    metadata: &little_exif::metadata::Metadata,
+    name: &str,
+    value: Option<&str>,
+) -> Option<ExifTag> {
+    let (hex, context_group) = parse_raw_tag_name(name)?;
+    let original = find_raw_tag(metadata, name);
+    let group = original
+        .as_ref()
+        .map(|t| t.get_group())
+        .unwrap_or(context_group);
+    let format = original
+        .as_ref()
+        .map(|t| t.format())
+        .unwrap_or(ExifTagFormat::UNDEF);
+    let raw = match value {
+        Some(v) => encode_value(format, &normalize_value(name, format, v))?,
+        None => encode_value(format, dummy_value_for_format(format))?,
+    };
+    ExifTag::from_u16_with_data(hex, &format, &raw, &Endian::Little, &group).ok()
 }
 
 fn tag_from_name(name: &str, value: &str) -> Option<ExifTag> {
@@ -1524,13 +1611,8 @@ fn read_generic_image_markers(path: &Path) -> Result<Vec<(String, String, String
                 const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
                 if payload.starts_with(XMP_PREFIX) {
                     let xmp = String::from_utf8_lossy(&payload[XMP_PREFIX.len()..]).to_string();
-                    let preview = if xmp.chars().count() > 4000 {
-                        let mut s: String = xmp.chars().take(4000).collect();
-                        s.push_str("… [truncated]");
-                        s
-                    } else { xmp };
-                    if !preview.trim().is_empty() {
-                        out.push(("XMP".into(), "Packet".into(), preview));
+                    if !xmp.trim().is_empty() {
+                        out.push(("XMP".into(), "Packet".into(), xmp));
                     }
                 }
             }
@@ -1597,10 +1679,37 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
 
     let mut metadata = load_metadata(dest)?;
     let mut applied = 0usize;
+    let mut xmp_ops: Vec<(String, Option<String>)> = Vec::new();
     for change in changes {
         match change {
+            TagChange::Set { engine_ref, value } if engine_ref.starts_with("XMP-") => {
+                xmp_ops.push((engine_ref.clone(), Some(value.clone())));
+                applied += 1;
+            }
+            TagChange::Delete { engine_ref } if engine_ref.starts_with("XMP-") => {
+                xmp_ops.push((engine_ref.clone(), None));
+                applied += 1;
+            }
+            TagChange::SetCustom { group, name, value } if group.starts_with("XMP-") => {
+                xmp_ops.push((format!("{group}:{name}"), Some(value.clone())));
+                applied += 1;
+            }
+            TagChange::Rename { engine_ref, new_name } if engine_ref.starts_with("XMP-") => {
+                let value = source_value(source, engine_ref).unwrap_or_default();
+                xmp_ops.push((engine_ref.clone(), None));
+                let group = engine_ref.split_once(':').map(|(g, _)| g).unwrap_or("XMP");
+                xmp_ops.push((format!("{group}:{new_name}"), Some(value)));
+                applied += 1;
+            }
             TagChange::Set { engine_ref, value } => {
                 let name = tag_name(engine_ref);
+                if parse_raw_tag_name(name).is_some() {
+                    let tag = raw_tag_from_metadata(&metadata, name, Some(value))
+                        .ok_or_else(|| AppError::Parse(format!("invalid EXIF value for {name}: {value}")))?;
+                    metadata.set_tag(tag);
+                    applied += 1;
+                    continue;
+                }
                 let tag = tag_from_name(name, value).ok_or_else(|| {
                     if catalog().contains_key(little_name_for(name)) {
                         AppError::Parse(format!("invalid EXIF value for {name}: {value}"))
@@ -1613,13 +1722,25 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
             }
             TagChange::Delete { engine_ref } => {
                 let name = tag_name(engine_ref);
+                if parse_raw_tag_name(name).is_some() {
+                    let tag = find_raw_tag(&metadata, name)
+                        .or_else(|| raw_tag_from_metadata(&metadata, name, None))
+                        .ok_or(AppError::ReadOnlyFormat)?;
+                    metadata.remove_tag(tag);
+                    applied += 1;
+                    continue;
+                }
                 let tag = tag_for_delete(name).ok_or(AppError::ReadOnlyFormat)?;
                 metadata.remove_tag(tag);
                 applied += 1;
             }
             TagChange::SetCustom { name, value, .. } => {
-                let tag = tag_from_name(name, value)
-                    .ok_or_else(|| AppError::Parse(format!("unsupported EXIF field: {name}")))?;
+                let tag = if parse_raw_tag_name(name).is_some() {
+                    raw_tag_from_metadata(&metadata, name, Some(value))
+                } else {
+                    tag_from_name(name, value)
+                }
+                .ok_or_else(|| AppError::Parse(format!("unsupported EXIF field: {name}")))?;
                 metadata.set_tag(tag);
                 applied += 1;
             }
@@ -1645,10 +1766,82 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
     metadata
         .write_to_file(dest)
         .map_err(|e| AppError::Io(e.to_string()))?;
+    if !xmp_ops.is_empty() {
+        apply_jpeg_xmp(dest, &xmp_ops)?;
+    }
     Ok(WriteReport {
         applied,
         warnings: Vec::new(),
     })
+}
+
+fn apply_jpeg_xmp(dest: &Path, ops: &[(String, Option<String>)]) -> Result<(), AppError> {
+    let data = std::fs::read(dest).map_err(|e| AppError::Io(e.to_string()))?;
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return Err(AppError::UnsupportedFormat);
+    }
+    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    let mut i = 2usize;
+    let mut found: Option<(usize, usize, String)> = None;
+    while i + 4 <= data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        let payload = &data[i + 2..i + seg_len];
+        if marker == 0xE1 && payload.starts_with(XMP_PREFIX) {
+            let xml = String::from_utf8_lossy(&payload[XMP_PREFIX.len()..]).to_string();
+            found = Some((i - 2, i + seg_len, xml));
+            break;
+        }
+        i += seg_len;
+    }
+    let Some((seg_start, seg_end, mut xml)) = found else {
+        return Ok(());
+    };
+    for (engine_ref, value) in ops {
+        let (group, name) = match engine_ref.rsplit_once(':') {
+            Some((g, n)) => (g, n),
+            None => continue,
+        };
+        let prefix = group.strip_prefix("XMP-").unwrap_or(group);
+        xml = crate::pdf::xmp_change_xml(&xml, prefix, name, value.as_deref());
+    }
+    let mut new_payload = Vec::new();
+    new_payload.extend_from_slice(XMP_PREFIX);
+    new_payload.extend_from_slice(xml.as_bytes());
+    if new_payload.len() + 2 > u16::MAX as usize {
+        return Err(AppError::Parse("XMP packet too large for JPEG APP1".into()));
+    }
+    let mut out = Vec::with_capacity(data.len() + new_payload.len());
+    out.extend_from_slice(&data[..seg_start]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((new_payload.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&new_payload);
+    out.extend_from_slice(&data[seg_end..]);
+    std::fs::write(dest, out).map_err(|e| AppError::Io(e.to_string()))?;
+    Ok(())
 }
 
 fn tag_name(engine_ref: &str) -> &str {

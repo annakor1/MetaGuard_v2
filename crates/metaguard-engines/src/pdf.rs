@@ -46,6 +46,14 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
     if let Some(lang) = catalog_language(&doc) {
         tags.push(make_tag("PDF", "Language", lang, false));
     }
+    if let Some(tagged) = catalog_tagged_pdf(&doc) {
+        tags.push(make_tag(
+            "PDF",
+            "TaggedPDF",
+            if tagged { "Yes" } else { "No" }.to_string(),
+            false,
+        ));
+    }
     tags.push(make_tag(
         "PDF",
         "Encrypted",
@@ -61,7 +69,7 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
             parsed.push(("XMP".into(), "Packet".into(), xmp));
         }
         for (group, name, value) in parsed {
-            tags.push(make_tag(&group, &name, value, false));
+            tags.push(make_tag(&group, &name, value, true));
         }
     }
 
@@ -166,7 +174,200 @@ fn read_xmp_attrs<F>(
     }
 }
 
-fn parse_xmp_fields(xml: &str) -> Vec<(String, String, String)> {
+fn catalog_tagged_pdf(doc: &Document) -> Option<bool> {
+    let catalog_id = match doc.trailer.get(b"Root") {
+        Ok(Object::Reference(id)) => *id,
+        _ => return None,
+    };
+    let catalog = match doc.get_object(catalog_id) {
+        Ok(Object::Dictionary(d)) => d,
+        _ => return None,
+    };
+    let mark = match catalog.get(b"MarkInfo") {
+        Ok(Object::Reference(id)) => doc.get_object(*id).ok()?,
+        Ok(obj) => obj,
+        _ => return None,
+    };
+    let dict = mark.as_dict().ok()?;
+    match dict.get(b"Marked") {
+        Ok(Object::Boolean(b)) => Some(*b),
+        Ok(Object::Name(n)) => Some(n == b"true"),
+        _ => Some(false),
+    }
+}
+
+fn xmp_stream_mut(doc: &mut Document) -> Option<&mut lopdf::Stream> {
+    let catalog_id = match doc.trailer.get(b"Root") {
+        Ok(Object::Reference(id)) => *id,
+        _ => return None,
+    };
+    let meta_id = {
+        let catalog = doc.get_object(catalog_id).ok()?.as_dict().ok()?;
+        match catalog.get(b"Metadata") {
+            Ok(Object::Reference(id)) => *id,
+            _ => return None,
+        }
+    };
+    match doc.get_object_mut(meta_id).ok()? {
+        Object::Stream(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn xml_escape_pdf(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub(crate) fn xmp_change_xml(xml: &str, prefix: &str, display: &str, value: Option<&str>) -> String {
+    // 1) Attribute form (common in compact XMP packets).
+    if let Some(updated) = xmp_change_attr(xml, prefix, display, value) {
+        return updated;
+    }
+    // 2) Element form (<prefix:Local>...</prefix:Local>).
+    let mut out = xml.to_string();
+    let needle = format!("{prefix}:");
+    let mut search_from = 0usize;
+    loop {
+        let Some(rel) = out[search_from..].find(&needle) else {
+            break;
+        };
+        let start = search_from + rel;
+        // Ensure we are inside an opening tag name.
+        let prev = out[..start].chars().rev().find(|c| !c.is_whitespace());
+        if prev != Some('<') {
+            search_from = start + needle.len();
+            continue;
+        }
+        let after = start + needle.len();
+        let local_end = out[after..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map(|x| after + x)
+            .unwrap_or(out.len());
+        let local = &out[after..local_end];
+        if !local.eq_ignore_ascii_case(display) {
+            search_from = local_end;
+            continue;
+        }
+        let Some(gt_rel) = out[local_end..].find('>') else {
+            break;
+        };
+        let open_end = local_end + gt_rel;
+        let qname = out[start..local_end].to_string();
+        if out[..open_end].ends_with('/') {
+            search_from = open_end + 1;
+            continue;
+        }
+        let close = format!("</{qname}>");
+        let Some(close_rel) = out[open_end..].find(&close) else {
+            break;
+        };
+        let content_start = open_end + 1;
+        let content_end = open_end + close_rel;
+        let elem_end = content_end + close.len();
+        match value {
+            None => {
+                out.replace_range(start - 1..elem_end, "");
+                search_from = start - 1;
+            }
+            Some(v) => {
+                let inner = &out[content_start..content_end];
+                if let Some(li_open_rel) = inner.find("<rdf:li") {
+                    let li_open = content_start + li_open_rel;
+                    let li_gt = inner[li_open_rel..].find('>').map(|x| li_open + x);
+                    let li_close = inner.find("</rdf:li>").map(|x| content_start + x);
+                    if let (Some(li_gt), Some(li_close)) = (li_gt, li_close) {
+                        if li_gt + 1 <= li_close {
+                            out.replace_range(li_gt + 1..li_close, &xml_escape_pdf(v));
+                            search_from = li_gt + 1 + xml_escape_pdf(v).len();
+                            continue;
+                        }
+                    }
+                }
+                out.replace_range(content_start..content_end, &xml_escape_pdf(v));
+                search_from = content_start + xml_escape_pdf(v).len();
+            }
+        }
+    }
+    out
+}
+
+fn xmp_change_attr(
+    xml: &str,
+    prefix: &str,
+    display: &str,
+    value: Option<&str>,
+) -> Option<String> {
+    let needle = format!("{prefix}:");
+    let mut out = xml.to_string();
+    let mut pos = 0usize;
+    loop {
+        let rel = out[pos..].find(&needle)?;
+        let start = pos + rel;
+        let after = start + needle.len();
+        let local_end = out[after..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .map(|x| after + x)
+            .unwrap_or(out.len());
+        let local = &out[after..local_end];
+        if !local.eq_ignore_ascii_case(display) {
+            pos = local_end;
+            continue;
+        }
+        let rest = out[local_end..].trim_start();
+        if !rest.starts_with('=') {
+            pos = local_end;
+            continue;
+        }
+        let eq_pos = out[local_end..].find('=')? + local_end;
+        let mut qpos = eq_pos + 1;
+        while qpos < out.len() && out.as_bytes()[qpos].is_ascii_whitespace() {
+            qpos += 1;
+        }
+        let quote = *out.as_bytes().get(qpos)?;
+        if quote != b'"' && quote != b'\'' {
+            pos = local_end;
+            continue;
+        }
+        let val_start = qpos + 1;
+        let val_end = out[val_start..].find(quote as char)? + val_start;
+        match value {
+            None => {
+                let attr_start = out[..start]
+                    .rfind(char::is_whitespace)
+                    .map(|x| x + 1)
+                    .unwrap_or(start);
+                out.replace_range(attr_start..val_end + 1, "");
+            }
+            Some(v) => {
+                out.replace_range(val_start..val_end, &xml_escape_pdf(v));
+            }
+        }
+        return Some(out);
+    }
+}
+
+fn update_xmp(doc: &mut Document, engine_ref: &str, value: Option<&str>) -> Result<(), AppError> {
+    let (group, name) = match engine_ref.rsplit_once(':') {
+        Some((g, n)) => (g, n),
+        None => return Err(AppError::Parse(format!("bad XMP ref: {engine_ref}"))),
+    };
+    let prefix = group.strip_prefix("XMP-").unwrap_or(group);
+    let stream = xmp_stream_mut(doc).ok_or_else(|| AppError::Parse("XMP stream not found".into()))?;
+    let bytes = stream
+        .decompressed_content_with_limit(4 * 1024 * 1024)
+        .unwrap_or_else(|_| stream.content.clone());
+    let xml = String::from_utf8_lossy(&bytes).to_string();
+    let updated = xmp_change_xml(&xml, prefix, name, value);
+    stream.set_plain_content(updated.into_bytes());
+    let _ = stream.compress();
+    Ok(())
+}
+
+pub(crate) fn parse_xmp_fields(xml: &str) -> Vec<(String, String, String)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
@@ -341,6 +542,11 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
     for change in changes {
         match change {
             TagChange::Set { engine_ref, value } => {
+                if engine_ref.starts_with("XMP-") {
+                    update_xmp(&mut doc, engine_ref, Some(value))?;
+                    applied += 1;
+                    continue;
+                }
                 let name = engine_ref.strip_prefix("PDF.Info:").unwrap_or(engine_ref);
                 let raw_key = pdf_key(&pdf_raw_key(name));
                 if !is_writable_info_key(&raw_key) {
@@ -350,6 +556,11 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 applied += 1;
             }
             TagChange::Delete { engine_ref } => {
+                if engine_ref.starts_with("XMP-") {
+                    update_xmp(&mut doc, engine_ref, None)?;
+                    applied += 1;
+                    continue;
+                }
                 let name = engine_ref.strip_prefix("PDF.Info:").unwrap_or(engine_ref);
                 let raw_key = pdf_key(&pdf_raw_key(name));
                 if !is_writable_info_key(&raw_key) {
@@ -358,8 +569,13 @@ pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteR
                 delete_info_key(&mut doc, &raw_key)?;
                 applied += 1;
             }
-            TagChange::SetCustom { name, value, .. } => {
-                set_info_key(&mut doc, &pdf_key(&pdf_raw_key(name)), value)?;
+            TagChange::SetCustom { group, name, value } => {
+                if group.starts_with("XMP-") {
+                    let engine_ref = format!("{group}:{name}");
+                    update_xmp(&mut doc, &engine_ref, Some(value))?;
+                } else {
+                    set_info_key(&mut doc, &pdf_key(&pdf_raw_key(name)), value)?;
+                }
                 applied += 1;
             }
             TagChange::Rename {
@@ -502,7 +718,7 @@ fn read_xmp_metadata(doc: &Document) -> Option<(String, bool)> {
     };
     let trimmed = text.trim().trim_end_matches('\0').trim().to_string();
     if trimmed.is_empty() { return None; }
-    let max_chars = 8000;
+    let max_chars = 1_000_000;
     if trimmed.chars().count() > max_chars {
         let s: String = trimmed.chars().take(max_chars).collect();
         return Some((s, true));

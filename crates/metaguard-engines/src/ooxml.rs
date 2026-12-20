@@ -280,26 +280,14 @@ fn parse_custom_properties(xml: &str) -> Result<BTreeMap<String, String>, AppErr
     Ok(out)
 }
 
+// All concrete properties discovered in core.xml/app.xml are editable; no
+// static whitelist of tag names is used.
 fn is_core_writable(name: &str) -> bool {
-    matches!(
-        name,
-        "title"
-            | "subject"
-            | "creator"
-            | "keywords"
-            | "description"
-            | "lastModifiedBy"
-            | "revision"
-            | "category"
-            | "contentStatus"
-    )
+    !name.trim().is_empty()
 }
 
 fn is_app_writable(name: &str) -> bool {
-    matches!(
-        name,
-        "Application" | "Company" | "Manager" | "HyperlinkBase"
-    )
+    !name.trim().is_empty()
 }
 
 pub fn write(source: &Path, dest: &Path, changes: &[TagChange]) -> Result<WriteReport, AppError> {

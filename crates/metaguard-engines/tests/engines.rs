@@ -360,3 +360,100 @@ fn pdf_custom_field_add_and_rename() {
         .any(|t| t.key.name == "CustomTwo" && t.value.display() == "First"));
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn image_unknown_exif_tag_is_dynamic_and_editable() {
+    let path = temp_copy("IMG_20260102_155227.jpg");
+    let snap = snapshot(&path);
+    let unknown = snap
+        .tags
+        .iter()
+        .find(|t| t.engine_ref == "EXIF:Tag(Exif, 34965)")
+        .expect("unknown tag discovered dynamically");
+    assert!(unknown.writable);
+    apply(
+        &path,
+        vec![TagChange::Set {
+            engine_ref: unknown.engine_ref.clone(),
+            value: "7".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.engine_ref == "EXIF:Tag(Exif, 34965)" && t.value.display() == "7"));
+    apply(
+        &path,
+        vec![TagChange::Delete {
+            engine_ref: "EXIF:Tag(Exif, 34965)".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(!snap
+        .tags
+        .iter()
+        .any(|t| t.engine_ref == "EXIF:Tag(Exif, 34965)"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pdf_xmp_field_edit_and_delete() {
+    let path = temp_copy("Гости на вечере у Фамусова.pdf");
+    apply(
+        &path,
+        vec![TagChange::Set {
+            engine_ref: "XMP-xmp:CreatorTool".into(),
+            value: "Updated Tool".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.engine_ref == "XMP-xmp:CreatorTool" && t.value.display() == "Updated Tool"));
+
+    apply(
+        &path,
+        vec![TagChange::Delete {
+            engine_ref: "XMP-xmp:CreatorTool".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(!snap
+        .tags
+        .iter()
+        .any(|t| t.engine_ref == "XMP-xmp:CreatorTool"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn legacy_doc_fields_are_scanned_dynamically() {
+    let path = temp_copy("Ф9_глава_0.doc");
+    let snap = snapshot(&path);
+    assert!(snap
+        .tags
+        .iter()
+        .any(|t| t.key.name == "Author" && t.value.display() == "Grushin"));
+    assert!(snap.tags.iter().any(|t| t.key.name == "Company"));
+    assert!(snap.tags.iter().any(|t| t.key.name == "Title"));
+    assert!(snap.tags.iter().any(|t| t.key.name == "DocFlags"));
+    assert!(snap.tags.iter().any(|t| t.key.name == "CompObjUserType"));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ooxml_core_date_field_is_editable() {
+    let path = temp_copy("footnotes.docx");
+    apply(
+        &path,
+        vec![TagChange::Set {
+            engine_ref: "Office.Core:CreateDate".into(),
+            value: "2026-01-02T03:04:05Z".into(),
+        }],
+    );
+    let snap = snapshot(&path);
+    assert!(snap.tags.iter().any(|t| t.key.name == "CreateDate"
+        && t.value.display() == "2026-01-02T03:04:05Z"));
+    fs::remove_file(path).unwrap();
+}

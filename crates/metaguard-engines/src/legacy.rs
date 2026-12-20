@@ -23,12 +23,10 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
                 if stream.read_to_end(&mut data).is_ok() {
                     let is_docsummary = stream_name.contains("DocumentSummaryInformation");
                     let props = parse_property_set(&data, is_docsummary);
-                    for (id, value) in props {
-                        let mut name = property_name(id, is_docsummary);
+                    for (name, mut value) in props {
                         if name == "Thumbnail" || name == "Dictionary" {
                             continue;
                         }
-                        let mut value = value;
                         if name == "CodePage" {
                             value = match value.as_str() {
                                 "1251" => "Windows Cyrillic".into(),
@@ -45,7 +43,6 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
                                 let major = v >> 16;
                                 let minor = v & 0xFFFF;
                                 if major > 0 || minor > 0 {
-                                    name = "AppVersion".into();
                                     value = format!("{major}.{minor:04}");
                                 }
                             }
@@ -55,9 +52,83 @@ pub fn read(probe: &FileProbe) -> Result<Vec<Tag>, AppError> {
                 }
             }
         }
+
+    // FIB metadata from the WordDocument stream (dynamic analysis of the header).
+    if let Ok(mut stream) = comp.open_stream("/WordDocument") {
+        let mut head = vec![0u8; 64];
+        let n = stream.read(&mut head).unwrap_or(0);
+        head.truncate(n);
+        if head.len() >= 12 && u16::from_le_bytes([head[0], head[1]]) == 0xA5EC {
+            let n_fib = u16::from_le_bytes([head[2], head[3]]);
+            let lid = u16::from_le_bytes([head[6], head[7]]);
+            let flags = u16::from_le_bytes([head[10], head[11]]);
+            let identification = match n_fib {
+                0..=101 => "Word 4.0",
+                102..=104 => "Word 5.0",
+                105..=106 => "Word 6.0",
+                107..=190 => "Word 6.0/95",
+                _ => "Word 8.0",
+            };
+            tags.push(make_tag("FlashPix", "Identification", identification, false));
+            tags.push(make_tag("FlashPix", "LanguageCode", language_name(lid), false));
+            let mut doc_flags = Vec::new();
+            if flags & 0x0008 != 0 {
+                doc_flags.push("Has picture");
+            }
+            if flags & 0x0200 != 0 {
+                doc_flags.push("1Table");
+            }
+            if flags & 0x1000 != 0 {
+                doc_flags.push("ExtChar");
+            }
+            tags.push(make_tag("FlashPix", "DocFlags", doc_flags.join(", "), false));
+            tags.push(make_tag(
+                "FlashPix",
+                "System",
+                if flags & 0x1000 != 0 { "Windows" } else { "Macintosh" },
+                false,
+            ));
+            tags.push(make_tag(
+                "FlashPix",
+                "Word97",
+                if n_fib >= 0x00C1 { "Yes" } else { "No" },
+                false,
+            ));
+        }
+    }
+    // OLE compound-object user type from the CompObj stream.
+    if let Ok(mut stream) = comp.open_stream("/\u{1}CompObj") {
+        let mut data = Vec::new();
+        if stream.read_to_end(&mut data).is_ok() && data.len() >= 0x20 {
+            let len = u32::from_le_bytes([data[0x1c], data[0x1d], data[0x1e], data[0x1f]]) as usize;
+            if len > 0 && 0x20 + len <= data.len() {
+                let raw = &data[0x20..0x20 + len];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                let (s, _, _) = encoding_rs::WINDOWS_1251.decode(&raw[..end]);
+                let text = s.trim().to_string();
+                tags.push(make_tag(
+                    "FlashPix",
+                    "CompObjUserTypeLen",
+                    len.to_string(),
+                    false,
+                ));
+                tags.push(make_tag("FlashPix", "CompObjUserType", text, false));
+            }
+        }
+    }
     }
 
     Ok(tags)
+}
+
+fn language_name(lid: u16) -> String {
+    match lid {
+        0x0419 => "Russian".into(),
+        0x0409 => "English (US)".into(),
+        0x0407 => "German".into(),
+        0x040C => "French".into(),
+        other => format!("0x{other:04X}"),
+    }
 }
 
 fn property_name(id: u32, doc_summary: bool) -> String {
@@ -98,7 +169,7 @@ fn property_name(id: u32, doc_summary: bool) -> String {
             10 => "MMClips",
             11 => "ScaleCrop",
             12 => "HeadingPairs",
-            13 => "TitlesOfParts",
+            13 => "TitleOfParts",
             14 => "Manager",
             15 => "Company",
             16 => "LinksUpToDate",
@@ -120,9 +191,12 @@ const FMTID_SUMMARY: [u8; 16] = [
 const FMTID_DOCSUMMARY: [u8; 16] = [
     0x02, 0xd5, 0xcd, 0xd5, 0x9c, 0x2e, 0x1b, 0x10, 0x93, 0x97, 0x08, 0x00, 0x2b, 0x2c, 0xf9, 0xae,
 ];
+const FMTID_USERDEFINED: [u8; 16] = [
+    0x05, 0xd5, 0xcd, 0xd5, 0x9c, 0x2e, 0x1b, 0x10, 0x93, 0x97, 0x08, 0x00, 0x2b, 0x2c, 0xf9, 0xae,
+];
 
-fn parse_property_set(data: &[u8], doc_summary: bool) -> BTreeMap<u32, String> {
-    let mut out = BTreeMap::new();
+fn parse_property_set(data: &[u8], doc_summary: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     if data.len() < 48 {
         return out;
     }
@@ -139,25 +213,27 @@ fn parse_property_set(data: &[u8], doc_summary: bool) -> BTreeMap<u32, String> {
         return out;
     }
     let expected = if doc_summary { FMTID_DOCSUMMARY } else { FMTID_SUMMARY };
-    let mut sections = Vec::new();
+    let mut sections: Vec<([u8; 16], usize)> = Vec::new();
     for i in 0..num_sets {
         let base = 28 + i * 20;
         if base + 20 > data.len() {
             break;
         }
-        let section_offset = u32_at(base + 16) as usize;
-        if &data[base..base + 16] == &expected {
-            sections.push(section_offset);
-        }
+        let mut fmtid = [0u8; 16];
+        fmtid.copy_from_slice(&data[base..base + 16]);
+        sections.push((fmtid, u32_at(base + 16) as usize));
     }
-    if sections.is_empty() {
-        // Fall back to the first section if the format identifier is non-standard.
-        if 28 + 20 <= data.len() {
-            sections.push(u32_at(28 + 16) as usize);
-        }
-    }
-    let mut codepage: u16 = 1252;
-    for section_offset in sections {
+    let matched: Vec<([u8; 16], usize)> = sections
+        .iter()
+        .copied()
+        .filter(|(fmtid, _)| fmtid == &expected || (doc_summary && fmtid == &FMTID_USERDEFINED))
+        .collect();
+    let sections_to_parse = if matched.is_empty() {
+        sections.into_iter().take(1).collect()
+    } else {
+        matched
+    };
+    for (fmtid, section_offset) in sections_to_parse {
         if section_offset + 8 > data.len() {
             continue;
         }
@@ -174,7 +250,7 @@ fn parse_property_set(data: &[u8], doc_summary: bool) -> BTreeMap<u32, String> {
             }
             entries.push((u32_at(off), u32_at(off + 4) as usize));
         }
-        // First pass: find code page.
+        let mut codepage: u16 = 1252;
         for (id, rel) in &entries {
             if *id == 1 {
                 let pos = section_offset + *rel;
@@ -183,13 +259,50 @@ fn parse_property_set(data: &[u8], doc_summary: bool) -> BTreeMap<u32, String> {
                 }
             }
         }
+        // Custom-property dictionary (property id 0) maps custom PIDs to names.
+        let mut custom_names: BTreeMap<u32, String> = BTreeMap::new();
+        let is_custom = fmtid == FMTID_USERDEFINED;
+        if is_custom {
+            if let Some((_, rel)) = entries.iter().find(|(id, _)| *id == 0) {
+                let pos = section_offset + *rel;
+                if pos + 4 <= data.len() {
+                    let count = u32_at(pos) as usize;
+                    let mut cur = pos + 4;
+                    for _ in 0..count.min(1024) {
+                        if cur + 8 > data.len() {
+                            break;
+                        }
+                        let pid = u32_at(cur);
+                        let len = u32_at(cur + 4) as usize;
+                        cur += 8;
+                        if cur + len > data.len() {
+                            break;
+                        }
+                        let name = decode_codepage(&data[cur..cur + len], codepage);
+                        custom_names.insert(pid, name);
+                        cur += (len + 3) & !3;
+                    }
+                }
+            }
+        }
         for (id, rel) in entries {
             let pos = section_offset + rel;
             if pos + 4 > data.len() {
                 continue;
             }
+            if id == 0 && is_custom {
+                continue;
+            }
+            let name = if is_custom {
+                custom_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("CustomProperty{id}"))
+            } else {
+                property_name(id, doc_summary)
+            };
             if let Some(value) = decode_value(data, pos, codepage, id) {
-                out.insert(id, value);
+                out.push((name, value));
             }
         }
         if section_offset + section_size > data.len() {
