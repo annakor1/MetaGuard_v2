@@ -192,7 +192,3 @@ node --check ui/main.js && node --check ui/debug.js   # опционально
 - временные файлы создаются только в директории целевого файла и удаляются при ошибках;
 - оригинал не изменяется до успешной проверки временной копии;
 - коды ошибок: `E_FILE_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_NOT_A_FILE`, `E_UNSUPPORTED_FORMAT`, `E_READ_ONLY_FORMAT`, `E_FILE_CHANGED`, `E_PARSE`, `E_ENGINE`, `E_IO`, `E_INTERNAL`.
-
-## Лицензия
-
-Указана в `Cargo.toml`: `MIT OR Apache-2.0`.
